@@ -52,7 +52,7 @@ setup_common_variables() {
     # commit hash, our revision is always 1.
     PACKAGE_REVISION=1
 
-    DEPENDENCIES="$(cat packages/debian-${DEBIAN_VERSION}-development.txt | xargs)"
+    DEPENDENCIES="$(xargs < "packages/debian-${DEBIAN_VERSION}-development.txt")"
 }
 
 check_package_dependencies() {
