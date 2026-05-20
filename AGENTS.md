@@ -111,6 +111,13 @@ meson setup build -Duse_fluidsynth=false -Duse_mt32emu=false
 - [x] Research best runner for Raspberry Pi: Local Pi 4 recommended
 - [ ] Setup self-hosted runner on local Pi 4
 - [ ] Test raspberry-pi.yml workflow on Pi 4
+- [x] Add Debian packaging for pcgeos-basebox (control, rules, copyright, lintian)
+- [x] Update scripts/build-debian-package.sh (DEBIAN_VERSION=12, debhelper 13, fork URLs)
+- [x] Create packages/debian-12-development.txt (without fluidsynth/mt32emu)
+- [x] Update .github/workflows/debian-package.yml for pcgeos-basebox
+- [x] Fix .gitignore /debian/ to not shadow contrib/linux/debian/
+- [x] Test debian-package CI on hastho repo (success, artifact uploaded)
+- [x] Tag v0.82.0-pigeos.78 (Debian packaging)
 
 ## PC-GEOS Feature Configuration
 
