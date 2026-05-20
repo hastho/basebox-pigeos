@@ -24,7 +24,9 @@ override_dh_auto_configure:
 	dh_auto_configure -- \
 		--buildtype=release \
 		-Duse_zlib_ng=false \
-		-Dtry_static_libs=iir,mt32emu --wrap-mode=default \
+		-Duse_fluidsynth=false \
+		-Duse_mt32emu=false \
+		-Dtry_static_libs=iir --wrap-mode=default \
 		-Dc_args="-g -O3" -Dcpp_args="-g -O3"
 
 override_dh_auto_build:

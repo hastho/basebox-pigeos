@@ -1,6 +1,6 @@
 Format: https://www.debian.org/doc/packaging-manuals/copyright-format/1.0/
-Source: https://github.com/dosbox-staging/dosbox-staging
-Upstream-Name: DOSBox Staging
+Source: https://github.com/hastho/basebox-pigeos
+Upstream-Name: PC-GEOS BaseBox
 
 Files: *
 Copyright: 2024 The DOSBox Staging Team and others.

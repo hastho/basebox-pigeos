@@ -32,7 +32,7 @@ jobs:
         run: |
           export DEBIAN_FRONTEND=noninteractive
           sudo apt-get update
-          sudo apt-get install -y $(cat packages/debian-11-development.txt)
+          sudo apt-get install -y $(cat packages/debian-12-development.txt)
 
       - name: Inject versioned package name
         run: |
@@ -50,7 +50,7 @@ jobs:
           #
           REVISION=1
 
-          PACKAGE_NAME=dosbox-staging_${VERSION}-${REVISION}_${{ matrix.arch }}
+          PACKAGE_NAME=pcgeos-basebox_${VERSION}-${REVISION}_${{ matrix.arch }}
 
           echo "PACKAGE_NAME=${PACKAGE_NAME}" >> $GITHUB_ENV
 

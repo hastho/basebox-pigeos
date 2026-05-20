@@ -83,5 +83,5 @@ tools/unlock_the_magic_mpeg_ps.exe
 
 # Debian build artifacts
 obj-*.-linux-gnu
-debian
+/debian/
 

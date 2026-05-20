@@ -14,14 +14,17 @@ is_system_debian_based() {
     fi
 }
 
+readonly DEBIAN_VERSION="${DEBIAN_VERSION:-12}"
+
 cd_to_repo_root() {
     cd "$(git rev-parse --show-toplevel)"
 }
 
 is_source_clean() {
-    if [[ -n "$(git status --ignored --porcelain)" ]]; then
+    if [[ -z "${SKIP_CLEAN_CHECK:-}" && -n "$(git status --ignored --porcelain)" ]]; then
         echo "The repository contains ignored or modified files, clean it with:"
         echo "git clean -ffdx"
+        echo "Set SKIP_CLEAN_CHECK=1 to bypass this check."
         exit 1
     fi
 }
@@ -34,9 +37,6 @@ copy_debian_metadata_to_root() {
 }
 
 setup_common_variables() {
-    local DEBIAN_VERSION=11
-
-    cp -rv contrib/linux/debian .
 
     PACKAGE="$(grep Package: debian/control | sed 's/.*: //')"
 
@@ -81,7 +81,7 @@ generate_mandatory_debian_change_record() {
         --controlmaint \
         --package "${PACKAGE}" \
         --newversion "${PACKAGE_VERSION}-${PACKAGE_REVISION}" \
-        "Commit history https://github.com/dosbox-staging/dosbox-staging/commits/main/"
+        "Commit history https://github.com/hastho/basebox-pigeos/commits/main/"
 }
 
 populate_build_depdencies() {
@@ -89,7 +89,7 @@ populate_build_depdencies() {
     CSV_DEPENDENCIES="${DEPENDENCIES// /,}"
 
     # The builder needs to know what version of deb-helper we're compatible with.
-    DEBHELPER="debhelper-compat (= 11)"
+    DEBHELPER="debhelper-compat (= 13)"
 
     # Insert the dependencies and helper version into the control file
     sed -i \
