@@ -34,6 +34,7 @@
 
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -333,8 +334,11 @@ DrawResult fill_rect(const Surface& surface, const ClipRect& clip,
 DrawResult draw_scan(const Surface& surface, const ClipRect& clip, int32_t y,
                      int32_t x1, int32_t x2, uint32_t color, Mix mix);
 
-// Line between two 16.16 fixed-point points, both endpoints included.
-// Coordinates are rounded to the nearest pixel; every pixel is clipped.
+// Line between two 16.16 fixed-point points, both endpoints included, drawn
+// with the same DDA as the FreeBE/AF stub driver (the pixel reference): one
+// pixel per step along the major axis, the minor coordinate advanced by a
+// truncated 16.16 step and rounded to the nearest pixel. Every pixel is
+// clipped.
 DrawResult draw_line(const Surface& surface, const ClipRect& clip,
                      int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                      uint32_t color, Mix mix);
@@ -359,17 +363,30 @@ DrawResult clip_blit(const Surface& surface, const ClipRect& clip,
                      BlitRect& out);
 
 // Writes an image (rows of r.width pixels, image_pitch bytes apart) to the
-// already clipped destination of r, combining it with the mix. Rejected if
-// the destination is not entirely inside the surface.
+// already clipped destination of r, combining it with the mix. Source
+// pixels equal to the transparent colour (at the surface's depth) are
+// skipped. Rejected if the destination is not entirely inside the surface.
 DrawResult put_image(const Surface& surface, const uint8_t* image,
-                     size_t image_pitch, const BlitRect& r, Mix mix);
+                     size_t image_pitch, const BlitRect& r, Mix mix,
+                     std::optional<uint32_t> transparent = std::nullopt);
+
+// Writes a 1 bpp image to the already clipped destination of r. Pixel i of
+// row n is bit (bit_offset + i) of the row starting at bits + n * pitch,
+// most significant bit first. Set bits use the fore colour and mix, clear
+// bits the back colour and mix (Mix::Nop leaves them unchanged). Rejected
+// if the destination is not entirely inside the surface.
+DrawResult put_mono_image(const Surface& surface, const uint8_t* bits,
+                          size_t pitch, uint32_t bit_offset, const BlitRect& r,
+                          uint32_t fore, Mix fore_mix, uint32_t back,
+                          Mix back_mix);
 
 // Copy within the surface (BitBlt). Overlapping source and destination are
 // handled. Rejected if the clipped source is not entirely inside the
 // surface.
 DrawResult blit_rect(const Surface& surface, const ClipRect& clip,
                      int32_t src_x, int32_t src_y, int32_t width,
-                     int32_t height, int32_t dst_x, int32_t dst_y, Mix mix);
+                     int32_t height, int32_t dst_x, int32_t dst_y, Mix mix,
+                     std::optional<uint32_t> transparent = std::nullopt);
 
 } // namespace VbeAf
 

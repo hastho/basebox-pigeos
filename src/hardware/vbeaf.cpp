@@ -449,28 +449,39 @@ DrawResult draw_line(const Surface& s, const ClipRect& clip, const int32_t fx1,
 	if (!is_valid_surface(s)) {
 		return DrawResult::Rejected;
 	}
-	// 16.16 fixed point to the nearest pixel (floor of value + 0.5).
-	auto to_pixel = [](const int32_t v) {
-		const int64_t shifted = static_cast<int64_t>(v) + 0x8000;
-		return shifted >= 0 ? shifted / 0x10000
-		                    : -((-shifted + 0xffff) / 0x10000);
+	// Division rounding towards minus infinity.
+	auto floor_div = [](const int64_t a, const int64_t d) {
+		return a >= 0 ? a / d : -((-a + d - 1) / d);
 	};
-	int64_t x        = to_pixel(fx1);
-	int64_t y        = to_pixel(fy1);
-	const int64_t xe = to_pixel(fx2);
-	const int64_t ye = to_pixel(fy2);
+	// 16.16 fixed point to the nearest pixel (floor of value + 0.5).
+	auto to_pixel = [&](const int32_t v) {
+		return floor_div(static_cast<int64_t>(v) + 0x8000, 0x10000);
+	};
+	// The same DDA as the FreeBE/AF stub driver, the pixel reference: step
+	// one pixel along the major axis (x if |dx| > |dy|), and add a 16.16
+	// step, truncated towards zero, to the minor coordinate, rounding it to
+	// the nearest pixel at each step. Computed in 64 bits, so that extreme
+	// coordinates cannot overflow.
+	const int64_t x1 = fx1, y1 = fy1, x2 = fx2, y2 = fy2;
+	const bool x_major = (x1 > x2 ? x1 - x2 : x2 - x1) > (y1 > y2 ? y1 - y2 : y2 - y1);
+	const int64_t major_from = to_pixel(static_cast<int32_t>(x_major ? x1 : y1));
+	const int64_t major_to   = to_pixel(static_cast<int32_t>(x_major ? x2 : y2));
+	const int64_t minor_from = x_major ? y1 : x1;
+	const int64_t minor_to   = x_major ? y2 : x2;
+	const int64_t dir        = major_from < major_to ? 1 : -1;
+	const int64_t steps      = (major_to - major_from) * dir;
+	const int64_t delta      = steps ? (minor_to - minor_from) / steps : 0;
 
 	const auto b    = bounds_of(s, clip);
 	const auto bpp  = s.bytes_per_pixel;
 	const auto src  = color & pixel_mask(bpp);
-	const int64_t dx = xe > x ? xe - x : x - xe;
-	const int64_t dy = -(ye > y ? ye - y : y - ye);
-	const int64_t sx = x < xe ? 1 : -1;
-	const int64_t sy = y < ye ? 1 : -1;
-	int64_t err      = dx + dy;
 
 	bool drawn = false, clipped = false, rejected = false;
-	for (;;) {
+	int64_t minor = minor_from;
+	for (int64_t i = 0, major = major_from; i <= steps; ++i, major += dir, minor += delta) {
+		const int64_t m = floor_div(minor + 0x8000, 0x10000);
+		const int64_t x = x_major ? major : m;
+		const int64_t y = x_major ? m : major;
 		if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) {
 			if (end_offset(s, x, y) > s.mem_size) {
 				rejected = true;
@@ -482,18 +493,6 @@ DrawResult draw_line(const Surface& s, const ClipRect& clip, const int32_t fx1,
 			}
 		} else {
 			clipped = true;
-		}
-		if (x == xe && y == ye) {
-			break;
-		}
-		const int64_t e2 = 2 * err;
-		if (e2 >= dy) {
-			err += dy;
-			x += sx;
-		}
-		if (e2 <= dx) {
-			err += dx;
-			y += sy;
 		}
 	}
 	if (rejected) {
@@ -558,7 +557,8 @@ static bool rect_inside(const Surface& s, const int64_t x, const int64_t y,
 }
 
 DrawResult put_image(const Surface& s, const uint8_t* image,
-                     const size_t image_pitch, const BlitRect& r, const Mix mix)
+                     const size_t image_pitch, const BlitRect& r, const Mix mix,
+                     const std::optional<uint32_t> transparent)
 {
 	if (!is_valid_surface(s) || !image) {
 		return DrawResult::Rejected;
@@ -576,13 +576,56 @@ DrawResult put_image(const Surface& s, const uint8_t* image,
 		const uint8_t* src = image + static_cast<size_t>(row) * image_pitch;
 		uint8_t* dst = s.mem + static_cast<size_t>(r.dst_y + row) * s.pitch +
 		               static_cast<size_t>(r.dst_x) * bpp;
-		if (mix == Mix::Replace) {
+		if (mix == Mix::Replace && !transparent) {
 			memcpy(dst, src, row_bytes);
 			continue;
 		}
+		const auto mask = pixel_mask(bpp);
+		const auto key  = transparent.value_or(0) & mask;
 		for (int32_t i = 0; i < r.width; ++i, src += bpp, dst += bpp) {
-			store_pixel(dst, bpp,
-			            apply_mix(load_pixel(dst, bpp), load_pixel(src, bpp), mix));
+			const auto value = load_pixel(src, bpp);
+			if (transparent && value == key) {
+				continue;
+			}
+			store_pixel(dst, bpp, apply_mix(load_pixel(dst, bpp), value, mix));
+		}
+	}
+	return DrawResult::Drawn;
+}
+
+DrawResult put_mono_image(const Surface& s, const uint8_t* bits,
+                          const size_t pitch, const uint32_t bit_offset,
+                          const BlitRect& r, const uint32_t fore,
+                          const Mix fore_mix, const uint32_t back,
+                          const Mix back_mix)
+{
+	if (!is_valid_surface(s) || !bits) {
+		return DrawResult::Rejected;
+	}
+	if (r.width <= 0 || r.height <= 0) {
+		return DrawResult::Empty;
+	}
+	const auto last_bit = static_cast<uint64_t>(bit_offset) +
+	                      static_cast<uint64_t>(r.width) - 1;
+	if (last_bit / 8 >= pitch ||
+	    !rect_inside(s, r.dst_x, r.dst_y, r.width, r.height)) {
+		return DrawResult::Rejected;
+	}
+	const auto bpp  = s.bytes_per_pixel;
+	const auto mask = pixel_mask(bpp);
+	for (int32_t row = 0; row < r.height; ++row) {
+		const uint8_t* src = bits + static_cast<size_t>(row) * pitch;
+		uint8_t* dst = s.mem + static_cast<size_t>(r.dst_y + row) * s.pitch +
+		               static_cast<size_t>(r.dst_x) * bpp;
+		for (int32_t i = 0; i < r.width; ++i, dst += bpp) {
+			const uint32_t bit = bit_offset + static_cast<uint32_t>(i);
+			const bool set     = (src[bit >> 3] & (0x80u >> (bit & 7))) != 0;
+			const auto mix     = set ? fore_mix : back_mix;
+			if (mix == Mix::Nop) {
+				continue;
+			}
+			const auto color = (set ? fore : back) & mask;
+			store_pixel(dst, bpp, apply_mix(load_pixel(dst, bpp), color, mix));
 		}
 	}
 	return DrawResult::Drawn;
@@ -591,7 +634,8 @@ DrawResult put_image(const Surface& s, const uint8_t* image,
 DrawResult blit_rect(const Surface& s, const ClipRect& clip, const int32_t src_x,
                      const int32_t src_y, const int32_t width,
                      const int32_t height, const int32_t dst_x,
-                     const int32_t dst_y, const Mix mix)
+                     const int32_t dst_y, const Mix mix,
+                     const std::optional<uint32_t> transparent)
 {
 	BlitRect r        = {};
 	const auto result = clip_blit(s, clip, src_x, src_y, width, height,
@@ -614,7 +658,7 @@ DrawResult blit_rect(const Surface& s, const ClipRect& clip, const int32_t src_x
 		               static_cast<size_t>(r.src_x) * bpp,
 		       row_bytes);
 	}
-	const auto written = put_image(s, tmp.data(), row_bytes, r, mix);
+	const auto written = put_image(s, tmp.data(), row_bytes, r, mix, transparent);
 	return written == DrawResult::Drawn ? result : written;
 }
 
@@ -654,8 +698,11 @@ const std::vector<Fn> implemented_functions = {
         Fn::DrawScan,
         Fn::DrawRect,
         Fn::DrawLine,
+        Fn::PutMonoImage,
         Fn::BitBlt,
         Fn::BitBltSys,
+        Fn::SrcTransBlt,
+        Fn::SrcTransBltSys,
 };
 
 struct State {
@@ -676,6 +723,7 @@ struct State {
 	const ModeDesc* mode = nullptr;
 	ClipRect clip        = {};
 	Mix fore_mix         = Mix::Replace;
+	Mix back_mix         = Mix::Replace; // clear bits of mono images
 
 	// Buffers: num_buffers buffers of buffer_lines lines each, stacked
 	// from the start of video memory; off-screen memory follows them.
@@ -1038,6 +1086,7 @@ void set_video_mode(const CallArgs& args)
 	state.mode           = mode;
 	state.clip           = {0, 0, mode->width - 1, mode->height - 1};
 	state.fore_mix       = Mix::Replace;
+	state.back_mix       = Mix::Replace;
 	state.total_lines    = total_lines;
 	state.buffer_lines   = buffer_lines;
 	state.num_buffers    = static_cast<uint32_t>(buffers);
@@ -1155,10 +1204,11 @@ void set_mix(const CallArgs& args)
 	constexpr auto index = static_cast<uint32_t>(Fn::SetMix);
 	const auto fore      = args.u32(1);
 	const auto back      = args.u32(2);
-	if (!is_valid_mix(fore)) {
-		reject(index, "unsupported foreground mix");
+	if (!is_valid_mix(fore) || !is_valid_mix(back)) {
+		reject(index, "unsupported mix");
 	} else {
 		state.fore_mix = static_cast<Mix>(fore);
+		state.back_mix = static_cast<Mix>(back);
 	}
 	trace(index, "(fore=%u, back=%u)", fore, back);
 }
@@ -1255,17 +1305,49 @@ bool blit_mix(const uint32_t index, const uint32_t op, Mix& mix)
 	return true;
 }
 
-void bit_blt(const CallArgs& args)
+// Reads rows [first_row, first_row + rows) of a client image into out,
+// row_bytes from each, starting skip_bytes into the row. Every row must lie
+// inside DS; nothing is read otherwise.
+bool read_client_rows(const uint32_t addr, const uint32_t pitch,
+                      const int32_t first_row, const int32_t rows,
+                      const uint64_t skip_bytes, const uint32_t row_bytes,
+                      std::vector<uint8_t>& out)
 {
-	constexpr auto index = static_cast<uint32_t>(Fn::BitBlt);
-	const auto left      = args.s32(1);
-	const auto top       = args.s32(2);
-	const auto width     = args.s32(3);
-	const auto height    = args.s32(4);
-	const auto dst_left  = args.s32(5);
-	const auto dst_top   = args.s32(6);
-	const auto op        = args.u32(7);
-	Mix mix              = Mix::Replace;
+	std::vector<PhysPt> linear(static_cast<size_t>(rows));
+	for (int32_t row = 0; row < rows; ++row) {
+		const uint64_t offset = static_cast<uint64_t>(addr) +
+		                        static_cast<uint64_t>(first_row + row) * pitch +
+		                        skip_bytes;
+		if (offset > UINT32_MAX ||
+		    !ds_range(static_cast<uint32_t>(offset), row_bytes,
+		              linear[static_cast<size_t>(row)])) {
+			return false;
+		}
+	}
+	out.resize(static_cast<size_t>(row_bytes) * static_cast<size_t>(rows));
+	for (int32_t row = 0; row < rows; ++row) {
+		MEM_BlockRead(linear[static_cast<size_t>(row)],
+		              out.data() + static_cast<size_t>(row) * row_bytes,
+		              row_bytes);
+	}
+	return true;
+}
+
+// BitBlt and SrcTransBlt: copy within video memory.
+void bit_blt(const CallArgs& args, const Fn fn)
+{
+	const auto index    = static_cast<uint32_t>(fn);
+	const auto left     = args.s32(1);
+	const auto top      = args.s32(2);
+	const auto width    = args.s32(3);
+	const auto height   = args.s32(4);
+	const auto dst_left = args.s32(5);
+	const auto dst_top  = args.s32(6);
+	const auto op       = args.u32(7);
+	const auto transparent = (fn == Fn::SrcTransBlt)
+	                               ? std::optional<uint32_t>(args.u32(8))
+	                               : std::nullopt;
+	Mix mix = Mix::Replace;
 	if (!state.mode) {
 		reject(index, "no mode set");
 		return;
@@ -1273,18 +1355,20 @@ void bit_blt(const CallArgs& args)
 	if (!blit_mix(index, op, mix)) {
 		return;
 	}
-	const auto result = blit_rect(current_surface(), state.clip, left, top,
-	                              width, height, dst_left, dst_top, mix);
+	const auto result = blit_rect(current_surface(), state.clip, left, top, width,
+	                              height, dst_left, dst_top, mix, transparent);
 	if (result == DrawResult::Rejected) {
 		reject(index, "source or destination outside video memory");
 	}
-	trace(index, "(%d,%d %dx%d -> %d,%d, op=%u) -> %s", left, top, width,
-	      height, dst_left, dst_top, op, to_string(result));
+	trace(index, "(%d,%d %dx%d -> %d,%d, op=%u, key=%x) -> %s", left, top,
+	      width, height, dst_left, dst_top, op, transparent.value_or(0),
+	      to_string(result));
 }
 
-void bit_blt_sys(const CallArgs& args)
+// BitBltSys and SrcTransBltSys: copy from client memory.
+void bit_blt_sys(const CallArgs& args, const Fn fn)
 {
-	constexpr auto index = static_cast<uint32_t>(Fn::BitBltSys);
+	const auto index     = static_cast<uint32_t>(fn);
 	const auto src_addr  = args.u32(1);
 	const auto src_pitch = args.s32(2);
 	const auto src_left  = args.s32(3);
@@ -1294,12 +1378,16 @@ void bit_blt_sys(const CallArgs& args)
 	const auto dst_left  = args.s32(7);
 	const auto dst_top   = args.s32(8);
 	const auto op        = args.u32(9);
-	Mix mix              = Mix::Replace;
+	const auto transparent = (fn == Fn::SrcTransBltSys)
+	                               ? std::optional<uint32_t>(args.u32(10))
+	                               : std::nullopt;
+	Mix mix = Mix::Replace;
 
 	auto done = [&](const char* result) {
-		trace(index, "(src=%08x pitch=%d, %d,%d %dx%d -> %d,%d, op=%u) -> %s",
-		      src_addr, src_pitch, src_left, src_top, width, height,
-		      dst_left, dst_top, op, result);
+		trace(index,
+		      "(src=%08x pitch=%d, %d,%d %dx%d -> %d,%d, op=%u, key=%x) -> %s",
+		      src_addr, src_pitch, src_left, src_top, width, height, dst_left,
+		      dst_top, op, transparent.value_or(0), result);
 	};
 	if (!state.mode) {
 		reject(index, "no mode set");
@@ -1328,22 +1416,81 @@ void bit_blt_sys(const CallArgs& args)
 	const auto bpp       = surface.bytes_per_pixel;
 	const auto row_bytes = static_cast<uint32_t>(r.width) * bpp;
 	thread_local std::vector<uint8_t> image;
-	image.resize(static_cast<size_t>(row_bytes) * static_cast<size_t>(r.height));
-	for (int32_t row = 0; row < r.height; ++row) {
-		const uint64_t offset = static_cast<uint64_t>(src_addr) +
-		                        static_cast<uint64_t>(r.src_y + row) *
-		                                static_cast<uint64_t>(src_pitch) +
-		                        static_cast<uint64_t>(r.src_x) * bpp;
-		PhysPt linear = 0;
-		if (offset > UINT32_MAX ||
-		    !ds_range(static_cast<uint32_t>(offset), row_bytes, linear)) {
-			reject(index, "source outside DS");
-			return done("rejected");
-		}
-		MEM_BlockRead(linear, image.data() + static_cast<size_t>(row) * row_bytes,
-		              row_bytes);
+	if (!read_client_rows(src_addr, static_cast<uint32_t>(src_pitch), r.src_y,
+	                      r.height, static_cast<uint64_t>(r.src_x) * bpp,
+	                      row_bytes, image)) {
+		reject(index, "source outside DS");
+		return done("rejected");
 	}
-	const auto written = put_image(surface, image.data(), row_bytes, r, mix);
+	const auto written = put_image(surface, image.data(), row_bytes, r, mix,
+	                               transparent);
+	if (written == DrawResult::Rejected) {
+		reject(index, "destination outside video memory");
+	}
+	done(to_string(written == DrawResult::Drawn ? clipped : written));
+}
+
+// PutMonoImage: 1 bpp image from client memory, e.g. a glyph.
+void put_mono(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::PutMonoImage);
+	const auto fore       = args.u32(1);
+	const auto back       = args.u32(2);
+	const auto dst_x      = args.s32(3);
+	const auto dst_y      = args.s32(4);
+	const auto byte_width = args.s32(5);
+	const auto src_x      = args.s32(6);
+	const auto src_y      = args.s32(7);
+	const auto width      = args.s32(8);
+	const auto height     = args.s32(9);
+	const auto image_addr = args.u32(10);
+
+	auto done = [&](const char* result) {
+		trace(index,
+		      "(fore=%x back=%x, image=%08x bytes=%d, %d,%d %dx%d -> %d,%d, "
+		      "mix=%u/%u) -> %s",
+		      fore, back, image_addr, byte_width, src_x, src_y, width, height,
+		      dst_x, dst_y, static_cast<unsigned>(state.fore_mix),
+		      static_cast<unsigned>(state.back_mix), result);
+	};
+	if (!state.mode) {
+		reject(index, "no mode set");
+		return done("rejected");
+	}
+	if (byte_width <= 0 || src_x < 0 || src_y < 0) {
+		reject(index, "invalid image layout");
+		return done("rejected");
+	}
+	if (width > 0 && static_cast<int64_t>(src_x) + width >
+	                         static_cast<int64_t>(byte_width) * 8) {
+		reject(index, "image wider than byteWidth");
+		return done("rejected");
+	}
+
+	const auto surface = current_surface();
+	BlitRect r         = {};
+	const auto clipped = clip_blit(surface, state.clip, src_x, src_y, width,
+	                               height, dst_x, dst_y, r);
+	if (clipped == DrawResult::Empty || clipped == DrawResult::Rejected) {
+		if (clipped == DrawResult::Rejected) {
+			reject(index, "destination outside video memory");
+		}
+		return done(to_string(clipped));
+	}
+	// Only the bytes holding the clipped columns are read.
+	const auto first_byte = static_cast<uint32_t>(r.src_x) >> 3;
+	const auto last_byte  = static_cast<uint32_t>(r.src_x + r.width - 1) >> 3;
+	const auto span       = last_byte - first_byte + 1;
+	thread_local std::vector<uint8_t> bits;
+	if (!read_client_rows(image_addr, static_cast<uint32_t>(byte_width), r.src_y,
+	                      r.height, first_byte, span, bits)) {
+		reject(index, "image outside DS");
+		return done("rejected");
+	}
+	const auto written = put_mono_image(surface, bits.data(), span,
+	                                    static_cast<uint32_t>(r.src_x) & 7, r,
+	                                    fore, state.fore_mix, back,
+	                                    state.back_mix);
 	if (written == DrawResult::Rejected) {
 		reject(index, "destination outside video memory");
 	}
@@ -1407,8 +1554,11 @@ Bitu vbeaf_callback()
 	case Fn::DrawScan: draw_scan(args); break;
 	case Fn::DrawRect: draw_rect(args); break;
 	case Fn::DrawLine: draw_line(args); break;
-	case Fn::BitBlt: bit_blt(args); break;
-	case Fn::BitBltSys: bit_blt_sys(args); break;
+	case Fn::PutMonoImage: put_mono(args); break;
+	case Fn::BitBlt:
+	case Fn::SrcTransBlt: bit_blt(args, fn); break;
+	case Fn::BitBltSys:
+	case Fn::SrcTransBltSys: bit_blt_sys(args, fn); break;
 	default:
 		// Not relocated by InitDriver, so a well-behaved client never
 		// gets here.
