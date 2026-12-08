@@ -22,6 +22,8 @@
 
 #include <gtest/gtest.h>
 
+#include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <vector>
 
@@ -159,6 +161,21 @@ TEST(VbeAfModeInfo, PixelFormats)
 	EXPECT_EQ(m32.BytesPerScanLine, 2560);
 }
 
+TEST(VbeAfModeInfo, BufferCounts)
+{
+	ModeDesc m = {0x101, 640, 480, 8, 640, HaveLinearBuffer | HaveMultiBuffer};
+	m.max_buffers = 13;
+	const auto info = make_mode_info(m);
+	EXPECT_EQ(info.MaxBuffers, 13);
+	EXPECT_EQ(info.BnkMaxBuffers, 13);
+	EXPECT_EQ(info.LinMaxBuffers, 13);
+
+	m.max_buffers = 300; // the per-model counts are 8-bit
+	const auto many = make_mode_info(m);
+	EXPECT_EQ(many.MaxBuffers, 300);
+	EXPECT_EQ(many.LinMaxBuffers, 255);
+}
+
 // --- Drawing engine --------------------------------------------------------
 
 // A surface with guard bytes before and after, to prove nothing outside it
@@ -191,6 +208,35 @@ protected:
 			v = (v << 8) | p[i];
 		}
 		return v;
+	}
+
+	void set_pixel(const int x, const int y, const uint32_t v)
+	{
+		auto* p = surface.mem + y * pitch + x * surface.bytes_per_pixel;
+		for (int i = 0; i < surface.bytes_per_pixel; ++i) {
+			p[i] = static_cast<uint8_t>(v >> (8 * i));
+		}
+	}
+
+	// Every pixel gets a distinct non-zero value derived from its position.
+	static uint32_t pattern_value(const int x, const int y, const uint8_t bpp)
+	{
+		const uint32_t v = static_cast<uint32_t>(y * 37 + x * 3 + 1) * 0x01010101u;
+		return bpp == 4 ? v : (bpp == 2 ? (v & 0xffff) : (v & 0xff));
+	}
+
+	void fill_pattern()
+	{
+		for (int y = 0; y < surface.height; ++y) {
+			for (int x = 0; x < surface.width; ++x) {
+				set_pixel(x, y, pattern_value(x, y, surface.bytes_per_pixel));
+			}
+		}
+	}
+
+	std::vector<uint8_t> snapshot() const
+	{
+		return {surface.mem, surface.mem + surface.mem_size};
 	}
 
 	size_t count_nonzero() const
@@ -346,6 +392,311 @@ TEST_F(FillTest, InvalidSurfaceIsRejected)
 	surface.mem             = nullptr;
 	EXPECT_EQ(fill_rect(surface, clip, 0, 0, 1, 1, 1, Mix::Replace),
 	          DrawResult::Rejected);
+}
+
+// --- Scans -----------------------------------------------------------------
+
+TEST_F(FillTest, ScanEndIsExclusive)
+{
+	make(16, 4, 1);
+	EXPECT_EQ(draw_scan(surface, clip, 1, 2, 5, 9, Mix::Replace), DrawResult::Drawn);
+	EXPECT_EQ(pixel(1, 1), 0u);
+	EXPECT_EQ(pixel(2, 1), 9u);
+	EXPECT_EQ(pixel(4, 1), 9u);
+	EXPECT_EQ(pixel(5, 1), 0u);
+	EXPECT_EQ(count_nonzero(), 3u);
+	// Swapped ends draw the same span.
+	EXPECT_EQ(draw_scan(surface, clip, 2, 5, 2, 9, Mix::Replace), DrawResult::Drawn);
+	EXPECT_EQ(count_nonzero(), 6u);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, ScanDegenerateAndClipped)
+{
+	make(16, 4, 2);
+	EXPECT_EQ(draw_scan(surface, clip, 0, 3, 3, 1, Mix::Replace), DrawResult::Empty);
+	EXPECT_EQ(draw_scan(surface, clip, 4, 0, 16, 1, Mix::Replace), DrawResult::Empty);
+	EXPECT_EQ(draw_scan(surface, clip, -1, 0, 16, 1, Mix::Replace), DrawResult::Empty);
+	EXPECT_EQ(count_nonzero(), 0u);
+	EXPECT_EQ(draw_scan(surface, clip, 3, INT32_MIN, INT32_MAX, 0xffff, Mix::Replace),
+	          DrawResult::Clipped);
+	EXPECT_EQ(count_nonzero(), 16u * 2u);
+	EXPECT_EQ(draw_scan(surface, clip, 0, 14, 20, 0xffff, Mix::Xor),
+	          DrawResult::Clipped);
+	EXPECT_EQ(pixel(15, 0), 0xffffu);
+	EXPECT_TRUE(guards_intact());
+}
+
+// --- Lines -----------------------------------------------------------------
+
+constexpr int32_t fx(const int32_t v)
+{
+	return v * 0x10000;
+}
+
+TEST_F(FillTest, LineEndpointsIncludedInAllOctants)
+{
+	make(16, 16, 1);
+	const int cx = 8, cy = 8;
+	const int ends[][2] = {{13, 10}, {10, 13}, {6, 13}, {3, 10},
+	                       {3, 6},   {6, 3},   {10, 3}, {13, 6}};
+	for (const auto& e : ends) {
+		std::fill(surface.mem, surface.mem + surface.mem_size, 0);
+		EXPECT_EQ(draw_line(surface, clip, fx(cx), fx(cy), fx(e[0]), fx(e[1]),
+		                    1, Mix::Replace),
+		          DrawResult::Drawn);
+		EXPECT_EQ(pixel(cx, cy), 1u);
+		EXPECT_EQ(pixel(e[0], e[1]), 1u);
+		const auto steps = std::max(std::abs(e[0] - cx), std::abs(e[1] - cy));
+		EXPECT_EQ(count_nonzero(), static_cast<size_t>(steps + 1))
+		        << "to " << e[0] << "," << e[1];
+	}
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, LineStraightDiagonalAndPoint)
+{
+	make(8, 8, 4);
+	EXPECT_EQ(draw_line(surface, clip, fx(1), fx(2), fx(6), fx(2), 0x11223344, Mix::Replace),
+	          DrawResult::Drawn);
+	EXPECT_EQ(pixel(1, 2), 0x11223344u);
+	EXPECT_EQ(pixel(6, 2), 0x11223344u);
+	EXPECT_EQ(draw_line(surface, clip, fx(0), fx(0), fx(7), fx(7), 1, Mix::Replace),
+	          DrawResult::Drawn);
+	for (int i = 0; i < 8; ++i) {
+		EXPECT_EQ(pixel(i, i), 1u);
+	}
+	EXPECT_EQ(draw_line(surface, clip, fx(5), fx(0), fx(5), fx(0), 7, Mix::Replace),
+	          DrawResult::Drawn);
+	EXPECT_EQ(pixel(5, 0), 7u);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, LineFixedPointRounding)
+{
+	make(8, 8, 1);
+	// 1.5 rounds to 2, 1.49 rounds to 1.
+	draw_line(surface, clip, 0x18000, 0x14000, 0x18000, 0x14000, 1, Mix::Replace);
+	EXPECT_EQ(pixel(2, 1), 1u);
+	EXPECT_EQ(count_nonzero(), 1u);
+	// -0.5 rounds to 0.
+	draw_line(surface, clip, -0x8000, 0x30000, -0x8000, 0x30000, 2, Mix::Replace);
+	EXPECT_EQ(pixel(0, 3), 2u);
+}
+
+TEST_F(FillTest, LineClippedAndOutside)
+{
+	make(8, 8, 1);
+	EXPECT_EQ(draw_line(surface, clip, fx(-4), fx(3), fx(20), fx(3), 1, Mix::Replace),
+	          DrawResult::Clipped);
+	EXPECT_EQ(count_nonzero(), 8u);
+	EXPECT_EQ(draw_line(surface, clip, fx(-10), fx(-10), fx(-1), fx(-5), 1, Mix::Replace),
+	          DrawResult::Empty);
+	clip = {2, 2, 4, 4};
+	EXPECT_EQ(draw_line(surface, clip, fx(0), fx(0), fx(7), fx(7), 5, Mix::Replace),
+	          DrawResult::Clipped);
+	EXPECT_EQ(pixel(1, 1), 0u);
+	EXPECT_EQ(pixel(2, 2), 5u);
+	EXPECT_EQ(pixel(4, 4), 5u);
+	EXPECT_EQ(pixel(5, 5), 0u);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, LineExtremeCoordinatesStayInside)
+{
+	make(8, 8, 2);
+	EXPECT_EQ(draw_line(surface, clip, INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX,
+	                    0xffff, Mix::Replace),
+	          DrawResult::Clipped);
+	for (int i = 0; i < 8; ++i) {
+		EXPECT_EQ(pixel(i, i), 0xffffu);
+	}
+	EXPECT_EQ(count_nonzero(), 8u * 2u);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, LineXorAndMemoryLimit)
+{
+	make(8, 8, 1);
+	draw_line(surface, clip, fx(0), fx(0), fx(7), fx(0), 0x0f, Mix::Replace);
+	draw_line(surface, clip, fx(0), fx(0), fx(3), fx(0), 0xff, Mix::Xor);
+	EXPECT_EQ(pixel(0, 0), 0xf0u);
+	EXPECT_EQ(pixel(4, 0), 0x0fu);
+	surface.mem_size = 8 * 4;
+	const auto before = snapshot();
+	EXPECT_EQ(draw_line(surface, clip, fx(0), fx(6), fx(7), fx(6), 1, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(snapshot(), before);
+	EXPECT_TRUE(guards_intact());
+}
+
+// --- Blits -----------------------------------------------------------------
+
+TEST_F(FillTest, ClipBlitShiftsSource)
+{
+	make(16, 16, 1);
+	BlitRect r = {};
+	EXPECT_EQ(clip_blit(surface, clip, 1, 2, 4, 3, 5, 6, r), DrawResult::Drawn);
+	EXPECT_EQ(r.src_x, 1);
+	EXPECT_EQ(r.dst_y, 6);
+	EXPECT_EQ(r.width, 4);
+	clip = {7, 7, 15, 15};
+	EXPECT_EQ(clip_blit(surface, clip, 1, 2, 4, 3, 5, 6, r), DrawResult::Clipped);
+	EXPECT_EQ(r.src_x, 3);
+	EXPECT_EQ(r.src_y, 3);
+	EXPECT_EQ(r.dst_x, 7);
+	EXPECT_EQ(r.dst_y, 7);
+	EXPECT_EQ(r.width, 2);
+	EXPECT_EQ(r.height, 2);
+	EXPECT_EQ(clip_blit(surface, clip, 0, 0, 4, 4, 0, 0, r), DrawResult::Empty);
+	EXPECT_EQ(clip_blit(surface, clip, 0, 0, 0, 4, 8, 8, r), DrawResult::Empty);
+}
+
+TEST_F(FillTest, BlitCopiesAtAllDepths)
+{
+	for (const uint8_t bpp : {1, 2, 4}) {
+		make(16, 8, bpp);
+		fill_pattern();
+		EXPECT_EQ(blit_rect(surface, clip, 0, 0, 3, 2, 10, 5, Mix::Replace),
+		          DrawResult::Drawn);
+		for (int y = 0; y < 2; ++y) {
+			for (int x = 0; x < 3; ++x) {
+				EXPECT_EQ(pixel(10 + x, 5 + y), pattern_value(x, y, bpp));
+			}
+		}
+		EXPECT_EQ(pixel(13, 5), pattern_value(13, 5, bpp));
+		EXPECT_EQ(pixel(9, 5), pattern_value(9, 5, bpp));
+		EXPECT_TRUE(guards_intact());
+	}
+}
+
+TEST_F(FillTest, OverlappingBlitsMatchACopyInEveryDirection)
+{
+	const int moves[][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1},
+	                        {2, 3}, {-3, -2}, {3, -1}, {-1, 2}};
+	for (const uint8_t bpp : {1, 2, 4}) {
+		for (const auto& m : moves) {
+			make(12, 12, bpp);
+			fill_pattern();
+			// Expected: the original pixels of the source rectangle.
+			const int sx = 3, sy = 3, w = 6, h = 5;
+			std::vector<uint32_t> expected;
+			for (int y = 0; y < h; ++y) {
+				for (int x = 0; x < w; ++x) {
+					expected.push_back(pixel(sx + x, sy + y));
+				}
+			}
+			EXPECT_EQ(blit_rect(surface, clip, sx, sy, w, h, sx + m[0],
+			                    sy + m[1], Mix::Replace),
+			          DrawResult::Drawn);
+			for (int y = 0; y < h; ++y) {
+				for (int x = 0; x < w; ++x) {
+					EXPECT_EQ(pixel(sx + m[0] + x, sy + m[1] + y),
+					          expected[static_cast<size_t>(y * w + x)])
+					        << "bpp " << int(bpp) << " move " << m[0]
+					        << "," << m[1] << " at " << x << "," << y;
+				}
+			}
+			EXPECT_TRUE(guards_intact());
+		}
+	}
+}
+
+TEST_F(FillTest, BlitMixes)
+{
+	make(8, 2, 1);
+	set_pixel(0, 0, 0xf0);
+	set_pixel(1, 0, 0xf0);
+	set_pixel(2, 0, 0xf0);
+	set_pixel(3, 0, 0xf0);
+	for (int x = 0; x < 4; ++x) {
+		set_pixel(x, 1, 0x3c);
+	}
+	blit_rect(surface, clip, 0, 1, 1, 1, 0, 0, Mix::Xor);
+	blit_rect(surface, clip, 1, 1, 1, 1, 1, 0, Mix::And);
+	blit_rect(surface, clip, 2, 1, 1, 1, 2, 0, Mix::Or);
+	blit_rect(surface, clip, 3, 1, 1, 1, 3, 0, Mix::Nop);
+	EXPECT_EQ(pixel(0, 0), 0xccu);
+	EXPECT_EQ(pixel(1, 0), 0x30u);
+	EXPECT_EQ(pixel(2, 0), 0xfcu);
+	EXPECT_EQ(pixel(3, 0), 0xf0u);
+}
+
+TEST_F(FillTest, BlitClippedDestinationTakesMatchingSource)
+{
+	make(8, 8, 1);
+	fill_pattern();
+	const auto original = snapshot();
+	clip = {3, 3, 4, 4};
+	EXPECT_EQ(blit_rect(surface, clip, 0, 0, 8, 8, 1, 1, Mix::Replace),
+	          DrawResult::Clipped);
+	EXPECT_EQ(pixel(3, 3), pattern_value(2, 2, 1));
+	EXPECT_EQ(pixel(4, 4), pattern_value(3, 3, 1));
+	EXPECT_EQ(pixel(5, 5), original[5 * 8 + 5]);
+	EXPECT_EQ(pixel(2, 2), original[2 * 8 + 2]);
+}
+
+TEST_F(FillTest, BlitSourceOutsideSurfaceIsRejected)
+{
+	make(8, 8, 2);
+	fill_pattern();
+	const auto before = snapshot();
+	EXPECT_EQ(blit_rect(surface, clip, 6, 6, 4, 4, 0, 0, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(blit_rect(surface, clip, -1, 0, 2, 2, 4, 4, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(blit_rect(surface, clip, INT32_MAX, INT32_MAX, 2, 2, 0, 0, Mix::Replace),
+	          DrawResult::Rejected);
+	// The destination clip shifts the source far outside.
+	EXPECT_EQ(blit_rect(surface, clip, 0, 0, INT32_MAX, INT32_MAX, -1000000,
+	                    -1000000, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(blit_rect(surface, clip, 0, 0, 4, 4, INT32_MAX, INT32_MAX, Mix::Replace),
+	          DrawResult::Empty);
+	EXPECT_EQ(snapshot(), before);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, BlitRespectsMemoryLimit)
+{
+	make(8, 8, 1);
+	fill_pattern();
+	surface.mem_size = 8 * 4; // only four lines of memory
+	const auto before = snapshot();
+	EXPECT_EQ(blit_rect(surface, clip, 0, 0, 2, 2, 0, 6, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(blit_rect(surface, clip, 0, 6, 2, 2, 0, 0, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(snapshot(), before);
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, PutImage)
+{
+	make(8, 8, 2);
+	const std::vector<uint8_t> image = {0x34, 0x12, 0x78, 0x56, 0, 0, // pitch 6
+	                                    0xcd, 0xab, 0x01, 0xef, 0, 0};
+	BlitRect r = {0, 0, 5, 6, 2, 2};
+	EXPECT_EQ(put_image(surface, image.data(), 6, r, Mix::Replace), DrawResult::Drawn);
+	EXPECT_EQ(pixel(5, 6), 0x1234u);
+	EXPECT_EQ(pixel(6, 6), 0x5678u);
+	EXPECT_EQ(pixel(5, 7), 0xabcdu);
+	EXPECT_EQ(pixel(6, 7), 0xef01u);
+	EXPECT_EQ(put_image(surface, image.data(), 6, r, Mix::Xor), DrawResult::Drawn);
+	EXPECT_EQ(count_nonzero(), 0u);
+
+	const auto before = snapshot();
+	EXPECT_EQ(put_image(surface, image.data(), 3, r, Mix::Replace),
+	          DrawResult::Rejected); // pitch shorter than a row
+	r.dst_x = 7;
+	EXPECT_EQ(put_image(surface, image.data(), 6, r, Mix::Replace),
+	          DrawResult::Rejected); // not inside the surface
+	r.dst_x = -1;
+	EXPECT_EQ(put_image(surface, image.data(), 6, r, Mix::Replace),
+	          DrawResult::Rejected);
+	EXPECT_EQ(put_image(surface, nullptr, 6, r, Mix::Replace), DrawResult::Rejected);
+	EXPECT_EQ(snapshot(), before);
+	EXPECT_TRUE(guards_intact());
 }
 
 } // namespace

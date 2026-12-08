@@ -51,6 +51,13 @@ typedef void(__cdecl* RestoreTextMode_t)(AF_DRIVER*);
 typedef void(__cdecl* SetMix_t)(AF_DRIVER*, long, long);
 typedef void(__cdecl* SetClipRect_t)(AF_DRIVER*, long, long, long, long);
 typedef void(__cdecl* DrawRect_t)(AF_DRIVER*, unsigned long, long, long, long, long);
+typedef void(__cdecl* DrawScan_t)(AF_DRIVER*, long, long, long, long);
+typedef void(__cdecl* DrawLine_t)(AF_DRIVER*, unsigned long, long, long, long, long);
+typedef void(__cdecl* SetBuffer_t)(AF_DRIVER*, long);
+typedef void(__cdecl* SetVisibleBuffer_t)(AF_DRIVER*, long, long);
+typedef void(__cdecl* SetDisplayStart_t)(AF_DRIVER*, long, long, long);
+typedef void(__cdecl* BitBlt_t)(AF_DRIVER*, long, long, long, long, long, long, long);
+typedef void(__cdecl* BitBltSys_t)(AF_DRIVER*, void*, long, long, long, long, long, long, long, long);
 
 struct AF_DRIVER {
 	char Signature[12];
@@ -99,9 +106,9 @@ struct AF_DRIVER {
 	RestoreTextMode_t RestoreTextMode;
 	void* GetClosestPixelClock;
 	void* SaveRestoreState;
-	void* SetDisplayStart;
-	void* SetActiveBuffer;
-	void* SetVisibleBuffer;
+	SetDisplayStart_t SetDisplayStart;
+	SetBuffer_t SetActiveBuffer;
+	SetVisibleBuffer_t SetVisibleBuffer;
 	void* GetDisplayStartStatus;
 	void* EnableStereoMode;
 	void* SetPaletteData;
@@ -121,13 +128,26 @@ struct AF_DRIVER {
 	void* SetLineStipple;
 	void* SetLineStippleCount;
 	SetClipRect_t SetClipRect;
-	void* DrawScan;
+	DrawScan_t DrawScan;
 	void* DrawPattScan;
 	void* DrawColorPattScan;
 	void* DrawScanList;
 	void* DrawPattScanList;
 	void* DrawColorPattScanList;
 	DrawRect_t DrawRect;
+	void* DrawPattRect;
+	void* DrawColorPattRect;
+	DrawLine_t DrawLine;
+	void* DrawStippleLine;
+	void* DrawTrap;
+	void* DrawTri;
+	void* DrawQuad;
+	void* PutMonoImage;
+	void* PutMonoImageLin;
+	void* PutMonoImageBM;
+	BitBlt_t BitBlt;
+	BitBltSys_t BitBltSys;
+	void* BitBltLin;
 };
 
 #pragma pack()
@@ -302,6 +322,175 @@ static void test_depth(AF_DRIVER* dc, unsigned char* fb, int bpp, int expect_acc
 	dc->RestoreTextMode(dc);
 }
 
+
+/* DS access for the DS-limit test. */
+unsigned short get_ds(void);
+#pragma aux get_ds = "mov ax, ds" value[ax];
+void load_ds(unsigned short sel);
+#pragma aux load_ds = "mov ds, ax" parm[ax];
+
+/* DPMI 000Ah/0008h: a copy of DS (base 0) with the given limit. */
+static unsigned short limited_ds(unsigned long limit)
+{
+	union REGS r;
+	unsigned short sel;
+	memset(&r, 0, sizeof(r));
+	r.w.ax = 0x000a;
+	r.w.bx = get_ds();
+	int386(0x31, &r, &r);
+	if (r.w.cflag) {
+		return 0;
+	}
+	sel    = r.w.ax;
+	r.w.ax = 0x0008;
+	r.w.bx = sel;
+	r.w.cx = (unsigned short)(limit >> 16);
+	r.w.dx = (unsigned short)(limit & 0xffff);
+	int386(0x31, &r, &r);
+	return r.w.cflag ? 0 : sel;
+}
+
+static void free_selector(unsigned short sel)
+{
+	union REGS r;
+	memset(&r, 0, sizeof(r));
+	r.w.ax = 0x0001;
+	r.w.bx = sel;
+	int386(0x31, &r, &r);
+}
+
+static unsigned char m2_src[16 * 8];
+
+/* M2: virtual screen, buffers, off-screen memory, blits, scans, lines. */
+static void test_m2(AF_DRIVER* dc, unsigned char* fb)
+{
+	AF_MODE_INFO info;
+	char what[160];
+	long pitch = 0;
+	unsigned long lines;
+	int mode = find_mode(dc, 640, 480, 8, &info);
+	int x, y, ok;
+
+	check(mode >= 0, "M2: 640x480 8 bpp mode present");
+	if (mode < 0) {
+		return;
+	}
+	lines = dc->TotalMemory * 1024UL / 640;
+	check((info.Attributes & 3) == 3, "M2: virtual scroll and multi-buffer attributes");
+	sprintf(what, "M2: MaxBuffers %u == %lu", info.MaxBuffers, lines / 480);
+	check(info.MaxBuffers == lines / 480, what);
+
+	/* Virtual screen with off-screen memory below it */
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000 | 0x1000), 640, 1000,
+	                       &pitch, 1, NULL) == 0,
+	      "M2: SetVideoMode with virtual 640x1000");
+	sprintf(what, "M2: BufferEndY %lu, off-screen %lu..%lu at %lu", dc->BufferEndY,
+	        dc->OffscreenStartY, dc->OffscreenEndY, dc->OffscreenOffset);
+	check(dc->BufferEndY == 999 && dc->OffscreenStartY == 1000 &&
+	              dc->OffscreenEndY == lines - 1 && dc->OffscreenOffset == 640UL * 1000,
+	      what);
+	dc->SetClipRect(dc, 0, 0, 639, (long)lines - 1);
+
+	dc->DrawRect(dc, 0x21, 5, (long)lines - 10, 16, 8);
+	check(fb[(lines - 10) * 640 + 5] == 0x21 && fb[(lines - 3) * 640 + 20] == 0x21,
+	      "M2: DrawRect into off-screen memory");
+	dc->BitBlt(dc, 5, (long)lines - 10, 16, 8, 100, 100, 0);
+	check(fb[100 * 640 + 100] == 0x21 && fb[107 * 640 + 115] == 0x21 &&
+	              fb[108 * 640 + 100] == 0 && fb[100 * 640 + 116] == 0,
+	      "M2: BitBlt off-screen to screen");
+
+	for (x = 0; x < 16; ++x) {
+		fb[200 * 640 + x] = (unsigned char)(x + 1);
+	}
+	dc->BitBlt(dc, 0, 200, 16, 1, 1, 200, 0);
+	ok = fb[200 * 640] == 1;
+	for (x = 0; x < 16; ++x) {
+		if (fb[200 * 640 + 1 + x] != x + 1) {
+			ok = 0;
+		}
+	}
+	check(ok, "M2: overlapping BitBlt");
+
+	for (y = 0; y < 8; ++y) {
+		for (x = 0; x < 16; ++x) {
+			m2_src[y * 16 + x] = (unsigned char)(0x40 + y * 16 + x);
+		}
+	}
+	dc->BitBltSys(dc, m2_src, 16, 2, 1, 4, 3, 300, 300, 0);
+	check(fb[300 * 640 + 300] == m2_src[1 * 16 + 2] &&
+	              fb[302 * 640 + 303] == m2_src[3 * 16 + 5] &&
+	              fb[303 * 640 + 300] == 0 && fb[300 * 640 + 304] == 0,
+	      "M2: BitBltSys");
+
+	dc->BitBltSys(dc, m2_src, -16, 0, 0, 4, 4, 400, 300, 0);
+	dc->BitBltSys(dc, m2_src, 16, 0, 0, 4, 4, 400, 300, 9);
+	dc->BitBlt(dc, 0, (long)lines - 2, 4, 4, 400, 300, 0);
+	dc->BitBlt(dc, 0, 0, 4, 4, 400, 300, 9);
+	check(fb[300 * 640 + 400] == 0 && fb[301 * 640 + 401] == 0,
+	      "M2: invalid blits write nothing");
+
+	{
+		/* The limit covers this program's data, but not past m2_src. */
+		unsigned long top = (unsigned long)m2_src + sizeof(m2_src);
+		unsigned long dcend = (unsigned long)dc + sizeof(*dc);
+		unsigned long limit = ((top > dcend ? top : dcend) + 0x1000) | 0xfff;
+		unsigned short old  = get_ds();
+		unsigned short sel  = limited_ds(limit);
+		check(sel != 0, "M2: DPMI data selector with a small limit");
+		if (sel) {
+			load_ds(sel);
+			dc->BitBltSys(dc, (void*)(limit + 1 - 16), 16, 0, 0, 4, 4, 500, 300, 0);
+			dc->BitBltSys(dc, m2_src, 16, 0, 0, 4, 4, 510, 300, 0);
+			load_ds(old);
+			free_selector(sel);
+			check(fb[300 * 640 + 500] == 0 && fb[303 * 640 + 503] == 0,
+			      "M2: BitBltSys source past the DS limit rejected");
+			check(fb[300 * 640 + 510] == m2_src[0],
+			      "M2: BitBltSys works within the DS limit");
+		}
+	}
+
+	dc->DrawScan(dc, 0x44, 10, 20, 30);
+	check(fb[10 * 640 + 20] == 0x44 && fb[10 * 640 + 29] == 0x44 &&
+	              fb[10 * 640 + 30] == 0 && fb[10 * 640 + 19] == 0,
+	      "M2: DrawScan, end exclusive");
+	dc->DrawLine(dc, 0x55, 50L << 16, 60L << 16, 60L << 16, 65L << 16);
+	check(fb[60 * 640 + 50] == 0x55 && fb[65 * 640 + 60] == 0x55,
+	      "M2: DrawLine endpoints");
+
+	/* Two buffers */
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000), 640, 480, &pitch, 2, NULL) == 0,
+	      "M2: SetVideoMode with two buffers");
+	check(dc->BufferEndY == 479 && dc->OriginOffset == 0 && dc->OffscreenStartY == 960,
+	      "M2: buffer 0 fields");
+	dc->SetActiveBuffer(dc, 1);
+	sprintf(what, "M2: SetActiveBuffer(1): origin %lu, off-screen %lu..%lu",
+	        dc->OriginOffset, dc->OffscreenStartY, dc->OffscreenEndY);
+	check(dc->OriginOffset == 640UL * 480 && dc->OffscreenStartY == 480 &&
+	              dc->OffscreenEndY == lines - 1 - 480,
+	      what);
+	dc->DrawRect(dc, 0x33, 0, 0, 2, 2);
+	check(fb[480 * 640] == 0x33 && fb[0] == 0, "M2: drawing goes to the active buffer");
+	dc->SetActiveBuffer(dc, 2);
+	check(dc->OriginOffset == 640UL * 480, "M2: invalid buffer index rejected");
+	dc->SetVisibleBuffer(dc, 1, 0);
+	dc->SetDisplayStart(dc, 0, 0, 0);
+	dc->SetActiveBuffer(dc, 0);
+
+	/* Mode sets that must fail */
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000 | 0x1000), 800, 480, &pitch, 1, NULL) != 0,
+	      "M2: wide virtual screen rejected");
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000 | 0x1000), 640, (long)lines + 1,
+	                       &pitch, 1, NULL) != 0,
+	      "M2: virtual height beyond video memory rejected");
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000), 640, 480, &pitch,
+	                       info.MaxBuffers + 1, NULL) != 0,
+	      "M2: too many buffers rejected");
+	check(dc->SetVideoMode(dc, (short)(mode | 0x4000), 640, 480, &pitch, 0, NULL) != 0,
+	      "M2: zero buffers rejected");
+	dc->RestoreTextMode(dc);
+}
+
 int main(int argc, char** argv)
 {
 	AF_DRIVER* dc;
@@ -326,8 +515,11 @@ int main(int argc, char** argv)
 	check(dc->GetVideoModeInfo && dc->SetVideoMode && dc->RestoreTextMode &&
 	              dc->SetMix && dc->SetClipRect && dc->DrawRect,
 	      "M1 functions relocated");
-	check(dc->DrawScan == NULL && dc->DrawScanList == NULL,
+	check(dc->DrawPattScan == NULL && dc->DrawScanList == NULL &&
+	              dc->PutMonoImage == NULL && dc->BitBltLin == NULL,
 	      "unimplemented functions stay null");
+	check(dc->DrawScan && dc->DrawLine && dc->BitBlt && dc->BitBltSys,
+	      "M2 functions relocated");
 
 	for (i = 0; dc->AvailableModes[i] != 0xffff; ++i) {
 		if (dc->GetVideoModeInfo(dc, (short)dc->AvailableModes[i], &info) == 0) {
@@ -351,6 +543,7 @@ int main(int argc, char** argv)
 	test_depth(dc, fb, 8, expect_accel);
 	test_depth(dc, fb, 16, expect_accel);
 	test_depth(dc, fb, 32, expect_accel);
+	test_m2(dc, fb);
 
 	/* Repeated mode set / text mode cycles */
 	ok = 1;
