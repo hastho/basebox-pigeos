@@ -101,6 +101,7 @@ unit_tests = [
     {'name': 'shell_redirection', 'deps': [dosbox_dep], 'extra_cpp': []},
     {'name': 'string_utils', 'deps': [libmisc_stubs_dep, libshell_stubs_dep]},
     {'name': 'support', 'deps': [libmisc_stubs_dep, libshell_stubs_dep]},
+    {'name': 'vbeaf', 'deps': [dosbox_dep], 'extra_cpp': []},
 ]
 
 extra_link_flags = []

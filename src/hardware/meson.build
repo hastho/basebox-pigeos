@@ -71,6 +71,7 @@ libhardware_sources = files(
     'vga_seq.cpp',
     'vga_tseng.cpp',
     'vga_xga.cpp',
+    'vbeaf.cpp',
     'virtualbox.cpp',
     'vmware.cpp',
     'voodoo.cpp',
