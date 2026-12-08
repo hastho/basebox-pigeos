@@ -58,6 +58,16 @@ typedef void(__cdecl* SetVisibleBuffer_t)(AF_DRIVER*, long, long);
 typedef void(__cdecl* SetDisplayStart_t)(AF_DRIVER*, long, long, long);
 typedef void(__cdecl* BitBlt_t)(AF_DRIVER*, long, long, long, long, long, long, long);
 typedef void(__cdecl* BitBltSys_t)(AF_DRIVER*, void*, long, long, long, long, long, long, long, long);
+typedef struct AF_CURSOR {
+	unsigned char xorMask[32][4];
+	unsigned char andMask[32][4];
+	unsigned long hotx;
+	unsigned long hoty;
+} AF_CURSOR;
+typedef void(__cdecl* SetCursor_t)(AF_DRIVER*, AF_CURSOR*);
+typedef void(__cdecl* SetCursorPos_t)(AF_DRIVER*, long, long);
+typedef void(__cdecl* SetCursorColor_t)(AF_DRIVER*, unsigned char, unsigned char, unsigned char);
+typedef void(__cdecl* ShowCursor_t)(AF_DRIVER*, long);
 typedef void(__cdecl* PutMonoImage_t)(AF_DRIVER*, long, long, long, long, long, long, long, long, long, void*);
 typedef void(__cdecl* SrcTransBlt_t)(AF_DRIVER*, long, long, long, long, long, long, long, unsigned long);
 typedef void(__cdecl* SrcTransBltSys_t)(AF_DRIVER*, void*, long, long, long, long, long, long, long, long, unsigned long);
@@ -117,10 +127,10 @@ struct AF_DRIVER {
 	void* SetPaletteData;
 	void* SetGammaCorrectData;
 	void* SetBank;
-	void* SetCursor;
-	void* SetCursorPos;
-	void* SetCursorColor;
-	void* ShowCursor;
+	SetCursor_t SetCursor;
+	SetCursorPos_t SetCursorPos;
+	SetCursorColor_t SetCursorColor;
+	ShowCursor_t ShowCursor;
 	void* WaitTillIdle;
 	void* EnableDirectAccess;
 	void* DisableDirectAccess;
@@ -596,11 +606,142 @@ static void test_m3(AF_DRIVER* dc, unsigned char* fb)
 	dc->RestoreTextMode(dc);
 }
 
+/* Simple checksum of the visible 640x480 screen at the given depth. */
+static unsigned long screen_sum(const unsigned char* fb, int bpp)
+{
+	unsigned long sum = 0;
+	unsigned long i, n = 640UL * 480UL * (unsigned long)(bpp / 8);
+	for (i = 0; i < n; ++i) {
+		sum = sum * 31 + fb[i];
+	}
+	return sum;
+}
+
+static AF_CURSOR m4_cursor;
+
+/* M4: hardware cursor. The pattern is in the KB after the memory the
+ * driver reports (TotalMemory); A = NOT and, B = xor, 4 bytes per 16
+ * pixels (A, A, B, B), 16 bytes per row. */
+static void test_m4(AF_DRIVER* dc, unsigned char* fb, int expect_cursor)
+{
+	static const int depths[3] = {8, 16, 32};
+	unsigned char* pattern = fb + dc->TotalMemory * 1024UL;
+	AF_MODE_INFO info;
+	long pitch = 0;
+	int d, i, all_bit = 1, mode;
+	unsigned long before;
+	char what[100];
+
+	if (!expect_cursor) {
+		check(dc->SetCursor == NULL && dc->SetCursorPos == NULL &&
+		              dc->SetCursorColor == NULL && dc->ShowCursor == NULL,
+		      "M4: hwcursor=false leaves the cursor functions null");
+		for (i = 0; dc->AvailableModes[i] != 0xffff; ++i) {
+			if (dc->GetVideoModeInfo(dc, (short)dc->AvailableModes[i], &info) == 0 &&
+			    (info.Attributes & 64)) {
+				all_bit = 0;
+			}
+		}
+		check(all_bit, "M4: hwcursor=false clears attribute bit 64");
+		return;
+	}
+	check(dc->SetCursor && dc->SetCursorPos && dc->SetCursorColor && dc->ShowCursor,
+	      "M4 functions relocated");
+	for (i = 0; dc->AvailableModes[i] != 0xffff; ++i) {
+		if (dc->GetVideoModeInfo(dc, (short)dc->AvailableModes[i], &info) != 0 ||
+		    !(info.Attributes & 64)) {
+			all_bit = 0;
+		}
+	}
+	check(all_bit, "M4: attribute bit 64 (hardware cursor) in every mode");
+
+	/* Row 0: pixel 0 foreground, 1 background, 2 inverted, 3 transparent;
+	   row 31, pixel 31 foreground. */
+	memset(&m4_cursor, 0, sizeof(m4_cursor));
+	m4_cursor.andMask[0][0]  = 0xc0;
+	m4_cursor.xorMask[0][0]  = 0xa0;
+	m4_cursor.andMask[31][3] = 0x01;
+	m4_cursor.xorMask[31][3] = 0x01;
+	m4_cursor.hotx           = 3;
+	m4_cursor.hoty           = 4;
+
+	for (d = 0; d < 3; ++d) {
+		mode = find_mode(dc, 640, 480, depths[d], &info);
+		if (mode < 0 ||
+		    dc->SetVideoMode(dc, (short)(mode | 0x4000), 640, 480, &pitch, 1, NULL) != 0) {
+			sprintf(what, "M4: set 640x480 %d bpp", depths[d]);
+			check(0, what);
+			continue;
+		}
+		dc->SetMix(dc, 0, 0);
+		dc->DrawRect(dc, 0x5a5a5a5aUL, 0, 0, 640, 480);
+		dc->DrawRect(dc, 0x12345678UL, 100, 100, 50, 50);
+		before = screen_sum(fb, depths[d]);
+
+		dc->SetCursor(dc, &m4_cursor);
+		dc->SetCursorColor(dc, 255, 128, 0);
+		dc->SetCursorPos(dc, 120, 120);
+		dc->ShowCursor(dc, 1);
+		sprintf(what, "M4: %d bpp: pattern written after the reported memory", depths[d]);
+		check(pattern[0] == 0x3f && pattern[2] == 0xa0 && pattern[1] == 0xff &&
+		              pattern[3] == 0x00 && pattern[4] == 0xff && pattern[6] == 0x00 &&
+		              pattern[31 * 16 + 5] == 0xfe && pattern[31 * 16 + 7] == 0x01 &&
+		              pattern[8] == 0xff && pattern[10] == 0x00 &&
+		              pattern[63 * 16 + 15] == 0x00 && pattern[63 * 16 + 13] == 0xff,
+		      what);
+
+		/* Moves across all edges, hide and show: no pixel changes */
+		dc->SetCursorPos(dc, 0, 0);
+		dc->SetCursorPos(dc, -10, -20);
+		dc->SetCursorPos(dc, 639, 479);
+		dc->SetCursorPos(dc, 700, 500);
+		dc->SetCursorPos(dc, 320, 240);
+		dc->ShowCursor(dc, 0);
+		dc->ShowCursor(dc, 1);
+		sprintf(what, "M4: %d bpp: cursor calls leave framebuffer pixels unchanged",
+		        depths[d]);
+		check(screen_sum(fb, depths[d]) == before, what);
+		dc->ShowCursor(dc, 0);
+	}
+
+	/* Invalid hotspot: rejected, the pattern stays */
+	m4_cursor.andMask[0][0] = 0xff;
+	m4_cursor.hotx          = 32;
+	dc->SetCursor(dc, &m4_cursor);
+	dc->ShowCursor(dc, 1);
+	check(pattern[0] == 0x3f, "M4: hotspot outside 32x32 rejected");
+	m4_cursor.hotx = 0;
+
+	/* AF_CURSOR past the DS limit: rejected, the pattern stays */
+	{
+		unsigned long top   = (unsigned long)&m4_cursor + sizeof(m4_cursor);
+		unsigned long dcend = (unsigned long)dc + sizeof(*dc);
+		unsigned long limit;
+		unsigned short old = get_ds();
+		unsigned short sel;
+		if (dcend > top) {
+			top = dcend;
+		}
+		limit = (top + 0x1000) | 0xfff;
+		sel   = limited_ds(limit);
+		if (sel) {
+			load_ds(sel);
+			dc->SetCursor(dc, (AF_CURSOR*)(limit - 100));
+			load_ds(old);
+			free_selector(sel);
+		}
+		check(sel != 0 && pattern[0] == 0x3f, "M4: AF_CURSOR past the DS limit rejected");
+	}
+	dc->ShowCursor(dc, 0);
+	dc->RestoreTextMode(dc);
+}
+
 int main(int argc, char** argv)
 {
 	AF_DRIVER* dc;
 	unsigned char* fb;
-	int expect_accel = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_accel  = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_cursor = !(argc > 1 && strcmp(argv[1], "nocursor") == 0);
 	int i, ok;
 	long pitch;
 	AF_MODE_INFO info;
@@ -653,6 +794,7 @@ int main(int argc, char** argv)
 	test_depth(dc, fb, 32, expect_accel);
 	test_m2(dc, fb);
 	test_m3(dc, fb);
+	test_m4(dc, fb, expect_cursor);
 
 	/* Repeated mode set / text mode cycles */
 	ok = 1;

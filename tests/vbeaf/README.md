@@ -39,9 +39,13 @@ aftest1 > c:\aftest1.txt
 exit
 ```
 
-Expected: `SUMMARY 80 checks, 0 failed` (M1 to M3 checks, including a
+Expected: `SUMMARY 90 checks, 0 failed` (M1 to M4 checks, including a
 DPMI selector with a small limit to test the DS checks of `BitBltSys`,
-`SrcTransBltSys` and `PutMonoImage`).
+`SrcTransBltSys`, `PutMonoImage` and `SetCursor`). The M4 part (#16) checks
+the hardware cursor: functions and attribute bit 64, the S3 overlay pattern
+in the KB after the reported memory (`TotalMemory`), unchanged framebuffer
+pixels while the cursor moves, and rejected hotspots and pointers. With
+`[vbeaf] hwcursor = false`, run `aftest1 nocursor`: expected `82 checks`.
 
 # Allegro 4.2 client test
 
@@ -104,7 +108,35 @@ Copy `alaftest.exe` and `cwsdpmi.exe` to `C:`. Do not leave a copy of
 `VBEAF.DRV` there: Allegro looks in the program directory before
 `VBEAF_PATH`, so a stale copy would hide `Z:\VBEAF.DRV`.
 
-Expected: `SUMMARY 62 checks, 0 failed` (and `4 checks` for `noaccel`).
+For M4 it shows Allegro's mouse cursor at 8, 16 and 32 bpp and checks
+`GFX_HW_CURSOR` and unchanged screen pixels; with `[vbeaf] hwcursor =
+false`, `alaftest nocursor` checks the fallback to Allegro's software
+cursor. The cursor tests need the DOS mouse driver (BaseBox's built-in one
+is enough).
+
+Expected: `SUMMARY 68 checks, 0 failed` (`65 checks` for `nocursor`, and
+`4 checks` for `noaccel`).
+
+## Cursor display check
+
+`curshow.c` (built like `alaftest`) shows the hardware cursor for
+screenshots: `curshow <8|16|32> [seconds]` holds Allegro's arrow over
+colour bars, then a 32x32 crosshair (hotspot in the middle) partly off the
+top-left and the bottom-right corners. `curshow <depth> 0` is interactive:
+the cursor follows the mouse, Space switches arrow/crosshair, H hides and
+shows it, Esc quits. The overlay is not in video memory, so check it on the
+screen or in a screenshot, not in a framebuffer dump. Allegro hides the
+hardware cursor while its hotspot is off screen, so the clipping at the top
+and left edges only shows with a hotspot inside the image.
+
+Known problem (#17), not caused by VBE/AF: an Allegro program that yields the
+CPU while waiting (`readkey()`, `rest()`; both use `__dpmi_yield`, INT 2Fh
+function 1680h through DPMI 0300h) can crash with a General Protection
+Fault in `__dpmi_int` if a mouse event arrives during the yield. It
+happens under CWSDPMI in BaseBox with Allegro's plain VESA driver and
+VBE/AF disabled as well. `curshow` therefore busy-waits for keys;
+`curshow <depth> 0 vesa` uses the VESA driver to reproduce it without
+VBE/AF.
 
 # Pixel reference: FreeBE/AF stub driver
 

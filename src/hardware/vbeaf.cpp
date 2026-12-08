@@ -215,7 +215,9 @@ std::vector<uint8_t> build_driver_image(const ImageParams& params,
 	put_le32(image, offsetof(DriverHeader, Attributes), global_attributes);
 	put_le32(image, offsetof(DriverHeader, BankSize), 64);
 	put_le32(image, offsetof(DriverHeader, BankedBasePtr), 0xa0000);
-	put_le32(image, offsetof(DriverHeader, LinearSize), params.total_memory_kb);
+	put_le32(image, offsetof(DriverHeader, LinearSize),
+	         params.linear_size_kb ? params.linear_size_kb
+	                               : params.total_memory_kb);
 	put_le32(image, offsetof(DriverHeader, LinearBasePtr), params.linear_base);
 	put_le32(image, offsetof(DriverHeader, LinearGranularity), 4);
 
@@ -662,6 +664,73 @@ DrawResult blit_rect(const Surface& s, const ClipRect& clip, const int32_t src_x
 	return written == DrawResult::Drawn ? result : written;
 }
 
+// --- Hardware cursor ------------------------------------------------------
+
+CursorPattern build_cursor_pattern(const uint8_t* af_cursor)
+{
+	CursorPattern pattern = {};
+	// All transparent: A = 1, B = 0
+	for (size_t row = 0; row < 64; ++row) {
+		for (size_t group = 0; group < 4; ++group) {
+			const size_t o  = row * 16 + group * 4;
+			pattern[o]      = 0xff;
+			pattern[o + 1]  = 0xff;
+			pattern[o + 2]  = 0x00;
+			pattern[o + 3]  = 0x00;
+		}
+	}
+	if (!af_cursor) {
+		return pattern;
+	}
+	const uint8_t* xor_mask = af_cursor;
+	const uint8_t* and_mask = af_cursor + CursorSize * 4;
+	for (size_t row = 0; row < static_cast<size_t>(CursorSize); ++row) {
+		// The 32 pixels of a row are pattern groups 0 and 1.
+		for (size_t byte = 0; byte < 4; ++byte) {
+			const size_t o = row * 16 + (byte / 2) * 4 + (byte % 2);
+			pattern[o]     = static_cast<uint8_t>(~and_mask[row * 4 + byte]);
+			pattern[o + 2] = xor_mask[row * 4 + byte];
+		}
+	}
+	return pattern;
+}
+
+CursorPlacement place_cursor(const int32_t x, const int32_t y,
+                             const uint32_t hot_x, const uint32_t hot_y,
+                             const uint16_t width, const uint16_t height)
+{
+	CursorPlacement p = {};
+	const int64_t left = static_cast<int64_t>(x) - hot_x;
+	const int64_t top  = static_cast<int64_t>(y) - hot_y;
+	if (left >= width || top >= height || left + CursorSize <= 0 ||
+	    top + CursorSize <= 0) {
+		return p;
+	}
+	p.visible   = true;
+	p.origin_x  = static_cast<uint16_t>(left < 0 ? 0 : left);
+	p.origin_y  = static_cast<uint16_t>(top < 0 ? 0 : top);
+	p.pattern_x = static_cast<uint8_t>(left < 0 ? -left : 0);
+	p.pattern_y = static_cast<uint8_t>(top < 0 ? -top : 0);
+	return p;
+}
+
+uint32_t cursor_color(const uint8_t bits_per_pixel, const uint8_t red,
+                      const uint8_t green, const uint8_t blue)
+{
+	switch (bits_per_pixel) {
+	case 8: return red;
+	case 15:
+		return static_cast<uint32_t>((red >> 3) << 10 | (green >> 3) << 5 |
+		                             (blue >> 3));
+	case 16:
+		return static_cast<uint32_t>((red >> 3) << 11 | (green >> 2) << 5 |
+		                             (blue >> 3));
+	default:
+		return static_cast<uint32_t>(red) << 16 |
+		       static_cast<uint32_t>(green) << 8 | blue;
+	}
+}
+
 } // namespace VbeAf
 
 // ---------------------------------------------------------------------------
@@ -705,10 +774,19 @@ const std::vector<Fn> implemented_functions = {
         Fn::SrcTransBltSys,
 };
 
+// Relocated only with [vbeaf] hwcursor = true.
+const std::vector<Fn> cursor_functions = {
+        Fn::SetCursor,
+        Fn::SetCursorPos,
+        Fn::SetCursorColor,
+        Fn::ShowCursor,
+};
+
 struct State {
-	bool enabled = false;
-	bool trace   = false;
-	bool strict  = true;
+	bool enabled  = false;
+	bool trace    = false;
+	bool strict   = true;
+	bool hwcursor = false;
 
 	callback_number_t callback = 0;
 	ImageLayout layout         = {};
@@ -741,9 +819,33 @@ struct State {
 	uint32_t vsync_fn    = 0;
 	uint32_t vsync_esp   = 0;
 	double vsync_target  = 0.0;
+
+	// Hardware cursor: kept across mode sets, shown with the S3 overlay
+	// from a pattern in the last KB of video memory.
+	CursorPattern cursor_pattern = build_cursor_pattern(nullptr);
+	uint32_t cursor_hot_x        = 0;
+	uint32_t cursor_hot_y        = 0;
+	int32_t cursor_x             = 0;
+	int32_t cursor_y             = 0;
+	uint8_t cursor_rgb[3]        = {255, 255, 255};
+	bool cursor_color_set        = false; // SetCursorColor called
+	bool cursor_visible          = false;
 };
 
 State state = {};
+
+// Video memory available to programs: all of it, less the cursor
+// pattern's KB at the end when the hardware cursor is enabled.
+uint32_t usable_vmem(const bool hwcursor)
+{
+	return vga.vmemsize - (hwcursor ? static_cast<uint32_t>(CursorPatternBytes) : 0);
+}
+uint32_t usable_vmem()
+{
+	return usable_vmem(state.hwcursor);
+}
+
+void update_cursor();
 
 // Arguments of the current call. cdecl: [esp] is the return address,
 // then the arguments, the driver structure pointer first.
@@ -852,11 +954,11 @@ Surface current_surface()
 	}
 	const uint32_t origin_line = state.active_buffer * state.buffer_lines;
 	const size_t origin = static_cast<size_t>(origin_line) * state.mode->pitch;
-	if (origin_line >= state.total_lines || origin >= vga.vmemsize) {
+	if (origin_line >= state.total_lines || origin >= usable_vmem()) {
 		return s;
 	}
 	s.mem             = vga.mem.linear + origin;
-	s.mem_size        = vga.vmemsize - origin;
+	s.mem_size        = usable_vmem() - origin;
 	s.pitch           = state.mode->pitch;
 	s.width           = state.mode->width;
 	s.height          = static_cast<uint16_t>(
@@ -1003,6 +1105,12 @@ void init_driver()
 		write_dc32(device_function_offset(fn),
 		           dc + stub_offset(state.layout, static_cast<uint32_t>(fn)));
 	}
+	if (state.hwcursor) {
+		for (const auto fn : cursor_functions) {
+			write_dc32(device_function_offset(fn),
+			           dc + stub_offset(state.layout, static_cast<uint32_t>(fn)));
+		}
+	}
 	trace(EntryInitDriver, "(dc=%08x) -> 0", dc);
 	reg_eax = 0;
 }
@@ -1050,7 +1158,7 @@ void set_video_mode(const CallArgs& args)
 	// The scan line length is fixed (no wide virtual screens); a virtual
 	// screen only adds lines. Buffers and off-screen memory share video
 	// memory.
-	const uint32_t total_lines = vga.vmemsize / mode->pitch;
+	const uint32_t total_lines = usable_vmem() / mode->pitch;
 	uint32_t buffer_lines      = mode->height;
 	if (raw & ModeFlagVirtualScroll) {
 		if (virtual_x > mode->width) {
@@ -1094,6 +1202,8 @@ void set_video_mode(const CallArgs& args)
 	state.visible_buffer = 0;
 	state.display_x      = 0;
 	state.display_y      = 0;
+	state.cursor_visible = false;
+	update_cursor();
 
 	if (bpl_ptr) {
 		mem_writed(bpl_out, mode->pitch);
@@ -1105,10 +1215,113 @@ void set_video_mode(const CallArgs& args)
 	reg_eax = 0;
 }
 
+// Shows or hides the S3 cursor overlay according to the cursor state.
+void update_cursor()
+{
+	auto& hgc = vga.s3.hgc;
+	if (!state.hwcursor) {
+		return;
+	}
+	CursorPlacement place = {};
+	if (state.mode && state.cursor_visible) {
+		place = place_cursor(state.cursor_x, state.cursor_y,
+		                     state.cursor_hot_x, state.cursor_hot_y,
+		                     state.mode->width, state.mode->height);
+	}
+	const bool show = place.visible;
+	if (show) {
+		const uint32_t offset = usable_vmem();
+		memcpy(vga.mem.linear + offset, state.cursor_pattern.data(),
+		       state.cursor_pattern.size());
+		hgc.startaddr = static_cast<uint16_t>(offset >> 10);
+		hgc.originx   = place.origin_x;
+		hgc.originy   = place.origin_y;
+		hgc.posx      = place.pattern_x;
+		hgc.posy      = place.pattern_y;
+
+		// Foreground as set; background black (palette entry 0 at 8 bpp),
+		// both in the mode's pixel format, least significant byte first.
+		const auto bpp = state.mode->bits_per_pixel;
+		const auto fore = cursor_color(bpp, state.cursor_rgb[0],
+		                               state.cursor_rgb[1], state.cursor_rgb[2]);
+		for (size_t i = 0; i < 4; ++i) {
+			hgc.forestack[i] = static_cast<uint8_t>(fore >> (8 * i));
+			hgc.backstack[i] = 0;
+		}
+	}
+	const uint8_t mode = show ? (hgc.curmode | 0x01) : (hgc.curmode & ~0x01);
+	if (mode != hgc.curmode) {
+		hgc.curmode = mode;
+		(void)VGA_ActivateHardwareCursor();
+	}
+}
+
+void set_cursor(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::SetCursor);
+	const auto ptr       = args.u32(1);
+	PhysPt linear        = 0;
+	if (!ds_range(ptr, static_cast<uint32_t>(AfCursorBytes), linear)) {
+		reject(index, "cursor outside DS");
+		trace(index, "(cursor=%08x) -> rejected", ptr);
+		return;
+	}
+	std::array<uint8_t, AfCursorBytes> data = {};
+	MEM_BlockRead(linear, data.data(), data.size());
+	const auto hot = [&](const size_t o) {
+		return static_cast<uint32_t>(data[o]) | data[o + 1] << 8 |
+		       data[o + 2] << 16 | static_cast<uint32_t>(data[o + 3]) << 24;
+	};
+	const auto hot_x = hot(CursorSize * 8);
+	const auto hot_y = hot(CursorSize * 8 + 4);
+	if (hot_x >= static_cast<uint32_t>(CursorSize) ||
+	    hot_y >= static_cast<uint32_t>(CursorSize)) {
+		reject(index, "hotspot outside the 32x32 cursor");
+		trace(index, "(cursor=%08x, hot=%u,%u) -> rejected", ptr, hot_x, hot_y);
+		return;
+	}
+	state.cursor_pattern = build_cursor_pattern(data.data());
+	state.cursor_hot_x   = hot_x;
+	state.cursor_hot_y   = hot_y;
+	update_cursor();
+	trace(index, "(cursor=%08x, hot=%u,%u)", ptr, hot_x, hot_y);
+}
+
+void set_cursor_pos(const CallArgs& args)
+{
+	state.cursor_x = args.s32(1);
+	state.cursor_y = args.s32(2);
+	update_cursor();
+	trace(static_cast<uint32_t>(Fn::SetCursorPos), "(%d,%d)", state.cursor_x,
+	      state.cursor_y);
+}
+
+void set_cursor_color(const CallArgs& args)
+{
+	// unsigned char arguments, passed as 32-bit stack slots
+	state.cursor_rgb[0]    = static_cast<uint8_t>(args.u32(1));
+	state.cursor_rgb[1]    = static_cast<uint8_t>(args.u32(2));
+	state.cursor_rgb[2]    = static_cast<uint8_t>(args.u32(3));
+	state.cursor_color_set = true;
+	update_cursor();
+	trace(static_cast<uint32_t>(Fn::SetCursorColor), "(%u,%u,%u)",
+	      state.cursor_rgb[0], state.cursor_rgb[1], state.cursor_rgb[2]);
+}
+
+void show_cursor(const CallArgs& args)
+{
+	const auto visible   = args.s32(1);
+	state.cursor_visible = visible != 0;
+	update_cursor();
+	trace(static_cast<uint32_t>(Fn::ShowCursor), "(visible=%d)", visible);
+}
+
 void restore_text_mode()
 {
+	state.cursor_visible = false;
+	state.mode           = nullptr;
+	update_cursor();
 	INT10_SetVideoMode(0x03);
-	state.mode = nullptr;
 	trace(static_cast<uint32_t>(Fn::RestoreTextMode), "()");
 }
 
@@ -1559,6 +1772,10 @@ Bitu vbeaf_callback()
 	case Fn::SrcTransBlt: bit_blt(args, fn); break;
 	case Fn::BitBltSys:
 	case Fn::SrcTransBltSys: bit_blt_sys(args, fn); break;
+	case Fn::SetCursor: set_cursor(args); break;
+	case Fn::SetCursorPos: set_cursor_pos(args); break;
+	case Fn::SetCursorColor: set_cursor_color(args); break;
+	case Fn::ShowCursor: show_cursor(args); break;
 	default:
 		// Not relocated by InitDriver, so a well-behaved client never
 		// gets here.
@@ -1569,7 +1786,7 @@ Bitu vbeaf_callback()
 	return CBRET_NONE;
 }
 
-std::vector<ModeDesc> collect_modes(const bool accel2d)
+std::vector<ModeDesc> collect_modes(const bool accel2d, const bool hwcursor)
 {
 	std::vector<ModeDesc> modes;
 	for (const auto id : candidate_modes) {
@@ -1595,7 +1812,7 @@ std::vector<ModeDesc> collect_modes(const bool accel2d)
 		default: continue;
 		}
 		m.pitch = static_cast<uint32_t>(m.width) * (m.bits_per_pixel / 8);
-		const uint32_t buffers = vga.vmemsize / (m.pitch * m.height);
+		const uint32_t buffers = usable_vmem(hwcursor) / (m.pitch * m.height);
 		if (buffers == 0) {
 			continue;
 		}
@@ -1607,6 +1824,9 @@ std::vector<ModeDesc> collect_modes(const bool accel2d)
 		}
 		if (accel2d) {
 			m.attributes |= HaveAccel2D;
+		}
+		if (hwcursor) {
+			m.attributes |= HaveHWCursor;
 		}
 		modes.push_back(m);
 	}
@@ -1631,8 +1851,9 @@ void VBEAF_Init(Section* sec)
 
 	state.enabled = true;
 	state.trace   = conf->Get_bool("trace");
-	state.strict  = conf->Get_bool("strict_validation");
-	state.modes   = collect_modes(conf->Get_bool("accel2d"));
+	state.strict   = conf->Get_bool("strict_validation");
+	state.hwcursor = conf->Get_bool("hwcursor");
+	state.modes    = collect_modes(conf->Get_bool("accel2d"), state.hwcursor);
 	if (state.modes.empty()) {
 		LOG_WARNING("VBEAF: No usable video modes; VBE/AF disabled");
 		state.enabled = false;
@@ -1644,7 +1865,8 @@ void VBEAF_Init(Section* sec)
 
 	ImageParams params      = {};
 	params.modes            = state.modes;
-	params.total_memory_kb  = vga.vmemsize / 1024;
+	params.total_memory_kb  = usable_vmem() / 1024;
+	params.linear_size_kb   = vga.vmemsize / 1024;
 	params.linear_base      = PciGfxLfbBase;
 	params.callback_number  = state.callback;
 	const auto image        = build_driver_image(params, &state.layout);
@@ -1653,11 +1875,13 @@ void VBEAF_Init(Section* sec)
 	AUTOEXEC_SetVariable("VBEAF_PATH", "Z:\\");
 
 	LOG_MSG("VBEAF: BaseBox VBE/AF %x.%02x driver on Z:\\VBEAF.DRV, %zu modes, "
-	        "%zu functions%s%s",
+	        "%zu functions%s%s%s",
 	        Version >> 8,
 	        Version & 0xff,
 	        state.modes.size(),
-	        implemented_functions.size(),
+	        implemented_functions.size() +
+	                (state.hwcursor ? cursor_functions.size() : 0),
 	        conf->Get_bool("accel2d") ? "" : ", acceleration masked",
+	        state.hwcursor ? "" : ", no hardware cursor",
 	        state.trace ? ", tracing" : "");
 }

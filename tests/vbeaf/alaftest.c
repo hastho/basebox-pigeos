@@ -109,7 +109,8 @@ static void test_depth(int depth, int expect_accel)
 		check((caps & GFX_HW_FILL) != 0, what);
 		sprintf(what, "%d bpp: GFX_HW_FILL_XOR reported", depth);
 		check((caps & GFX_HW_FILL_XOR) != 0, what);
-		sprintf(what, "%d bpp: no hardware cursor reported (not in M1)", depth);
+		/* GFX_HW_CURSOR is only set once a cursor is shown (test_cursor) */
+		sprintf(what, "%d bpp: GFX_HW_CURSOR not set before show_mouse", depth);
 		check((caps & GFX_HW_CURSOR) == 0, what);
 		sprintf(what, "%d bpp: rectfill result correct (%s)", depth, file);
 		check(ok, what);
@@ -335,9 +336,55 @@ static void test_sprites_and_text(int depth)
 	check(text_solid, what);
 }
 
+/* M4: Allegro installs the hardware cursor (GFX_HW_CURSOR) and moving it
+ * leaves the screen pixels unchanged; with hwcursor = false it falls back
+ * to its software cursor, which draws into the screen. */
+static void test_cursor(int depth, int expect_hw)
+{
+	char what[120];
+	int bg, x, y, same = 1, hw;
+
+	set_color_depth(depth);
+	if (set_gfx_mode(GFX_VBEAF, 640, 480, 0, 0) != 0) {
+		sprintf(what, "%d bpp: set_gfx_mode for the cursor test", depth);
+		check(0, what);
+		return;
+	}
+	bg = makecol(0, 64, 128);
+	clear_to_color(screen, bg);
+	set_mouse_sprite(NULL);
+	position_mouse(100, 100);
+	show_mouse(screen);
+	hw = (gfx_capabilities & GFX_HW_CURSOR) != 0;
+	position_mouse(10, 10);
+	position_mouse(300, 200);
+	rest(50);
+	for (y = 0; y < 480 && same; y += 2) {
+		for (x = 0; x < 640; x += 2) {
+			if (getpixel(screen, x, y) != bg) {
+				same = 0;
+				break;
+			}
+		}
+	}
+	show_mouse(NULL);
+	set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+
+	if (expect_hw) {
+		sprintf(what, "%d bpp: GFX_HW_CURSOR: Allegro uses the hardware cursor", depth);
+		check(hw, what);
+		sprintf(what, "%d bpp: hardware cursor leaves the screen pixels unchanged", depth);
+		check(same, what);
+	} else {
+		sprintf(what, "%d bpp: hwcursor=false: software cursor (no GFX_HW_CURSOR)", depth);
+		check(!hw && !same, what);
+	}
+}
+
 int main(int argc, char** argv)
 {
-	int expect_accel = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_accel  = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_cursor = !(argc > 1 && strcmp(argv[1], "nocursor") == 0);
 	int i, ok;
 
 	if (allegro_init() != 0) {
@@ -345,6 +392,10 @@ int main(int argc, char** argv)
 		return 1;
 	}
 
+	install_timer();
+	if (install_mouse() < 0) {
+		printf("INFO no mouse driver: cursor tests skipped\n");
+	}
 	list_modes();
 	test_depth(8, expect_accel);
 	test_depth(16, expect_accel);
@@ -357,6 +408,11 @@ int main(int argc, char** argv)
 		test_sprites_and_text(8);
 		test_sprites_and_text(16);
 		test_sprites_and_text(32);
+		if (mouse_driver && mouse_driver->id != MOUSEDRV_NONE) {
+			test_cursor(8, expect_cursor);
+			test_cursor(16, expect_cursor);
+			test_cursor(32, expect_cursor);
+		}
 
 		set_color_depth(16);
 		ok = 1;

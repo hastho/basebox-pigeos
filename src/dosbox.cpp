@@ -1229,6 +1229,12 @@ void DOSBOX_Init()
 	        "Advertise 2D acceleration in the driver's video modes (enabled by default).\n"
 	        "Disable to test how programs behave without acceleration.");
 
+	pbool = secprop->Add_bool("hwcursor", only_at_start, true);
+	pbool->Set_help(
+	        "Provide a hardware cursor through the S3 cursor overlay (enabled by default).\n"
+	        "Its pattern uses the last KB of video memory. Disable to make programs\n"
+	        "fall back to a software cursor.");
+
 	pbool = secprop->Add_bool("strict_validation", only_at_start, true);
 	pbool->Set_help(
 	        "Log a warning for every rejected VBE/AF call (enabled by default).");

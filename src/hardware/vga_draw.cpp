@@ -662,8 +662,9 @@ static uint8_t * VGA_Draw_LIN32_Line_HWMouse(Bitu vidstart, Bitu /*line*/) {
 				cursorStartBit=0;
 				if (bitsA&bit) {
 					if (bitsB & bit) {
+						// Invert the colour (all 24 RGB bits, not only 16)
 						const auto xat = read_unaligned_uint32_at(TempLine, i);
-						write_unaligned_uint32_at(TempLine, i, xat ^ 0xffff);
+						write_unaligned_uint32_at(TempLine, i, xat ^ 0x00ffffff);
 					}
 					// else Transparent
 				} else if (bitsB & bit) {

@@ -141,6 +141,116 @@ TEST(VbeAfImage, KnownFunctionOffsets)
 	EXPECT_STREQ(function_name(EntryInitDriver), "InitDriver");
 }
 
+// --- Hardware cursor -------------------------------------------------------
+
+namespace {
+
+// Pixel (x, y) of an S3 overlay pattern: bit A in bit 0, bit B in bit 1.
+int pattern_pixel(const CursorPattern& p, const int x, const int y)
+{
+	const size_t o   = static_cast<size_t>(y) * 16 + static_cast<size_t>(x / 16) * 4 +
+	                   static_cast<size_t>((x % 16) / 8);
+	const int bit    = 0x80 >> (x % 8);
+	const int a      = (p[o] & bit) ? 1 : 0;
+	const int b      = (p[o + 2] & bit) ? 1 : 0;
+	return a | (b << 1);
+}
+
+constexpr int Foreground  = 0b10;
+constexpr int Background  = 0b00;
+constexpr int Transparent = 0b01;
+constexpr int Inverted    = 0b11;
+
+} // namespace
+
+TEST(VbeAfCursor, EmptyPatternIsTransparent)
+{
+	const auto p = build_cursor_pattern(nullptr);
+	for (int y = 0; y < 64; ++y) {
+		for (int x = 0; x < 64; ++x) {
+			ASSERT_EQ(pattern_pixel(p, x, y), Transparent) << x << "," << y;
+		}
+	}
+}
+
+TEST(VbeAfCursor, MasksMapToPatternBits)
+{
+	std::array<uint8_t, AfCursorBytes> c = {};
+	uint8_t* xor_mask = c.data();
+	uint8_t* and_mask = c.data() + 32 * 4;
+	// Row 0: pixel 0 foreground, 1 background, 2 inverted, 3 transparent
+	and_mask[0] = 0xc0; // 1100 0000
+	xor_mask[0] = 0xa0; // 1010 0000
+	// Row 5: pixel 31 (last byte, lowest bit) foreground
+	and_mask[5 * 4 + 3] = 0x01;
+	xor_mask[5 * 4 + 3] = 0x01;
+	// Row 31: pixel 16 (third byte, highest bit) background
+	and_mask[31 * 4 + 2] = 0x80;
+
+	const auto p = build_cursor_pattern(c.data());
+	EXPECT_EQ(pattern_pixel(p, 0, 0), Foreground);
+	EXPECT_EQ(pattern_pixel(p, 1, 0), Background);
+	EXPECT_EQ(pattern_pixel(p, 2, 0), Inverted);
+	EXPECT_EQ(pattern_pixel(p, 3, 0), Transparent);
+	EXPECT_EQ(pattern_pixel(p, 31, 5), Foreground);
+	EXPECT_EQ(pattern_pixel(p, 30, 5), Transparent);
+	EXPECT_EQ(pattern_pixel(p, 16, 31), Background);
+	EXPECT_EQ(pattern_pixel(p, 15, 31), Transparent);
+	// Outside the 32x32 image
+	EXPECT_EQ(pattern_pixel(p, 32, 0), Transparent);
+	EXPECT_EQ(pattern_pixel(p, 0, 32), Transparent);
+	EXPECT_EQ(pattern_pixel(p, 63, 63), Transparent);
+}
+
+TEST(VbeAfCursor, PlacementOnScreenAndAtEdges)
+{
+	// Fully on screen; the hotspot is subtracted
+	auto p = place_cursor(100, 50, 3, 4, 640, 480);
+	EXPECT_TRUE(p.visible);
+	EXPECT_EQ(p.origin_x, 97);
+	EXPECT_EQ(p.origin_y, 46);
+	EXPECT_EQ(p.pattern_x, 0);
+	EXPECT_EQ(p.pattern_y, 0);
+
+	// Partly off the left and top: the pattern is cut, not clamped
+	p = place_cursor(5, 2, 10, 12, 640, 480);
+	EXPECT_TRUE(p.visible);
+	EXPECT_EQ(p.origin_x, 0);
+	EXPECT_EQ(p.origin_y, 0);
+	EXPECT_EQ(p.pattern_x, 5);
+	EXPECT_EQ(p.pattern_y, 10);
+
+	// Partly off the right and bottom: the overlay clips there itself
+	p = place_cursor(639, 479, 0, 0, 640, 480);
+	EXPECT_TRUE(p.visible);
+	EXPECT_EQ(p.origin_x, 639);
+	EXPECT_EQ(p.origin_y, 479);
+
+	// Last pixel column of the image just on screen at the left
+	p = place_cursor(-31, 0, 0, 0, 640, 480);
+	EXPECT_TRUE(p.visible);
+	EXPECT_EQ(p.pattern_x, 31);
+
+	// Entirely off screen on each side
+	EXPECT_FALSE(place_cursor(-32, 0, 0, 0, 640, 480).visible);
+	EXPECT_FALSE(place_cursor(0, -32, 0, 0, 640, 480).visible);
+	EXPECT_FALSE(place_cursor(640, 0, 0, 0, 640, 480).visible);
+	EXPECT_FALSE(place_cursor(0, 480, 0, 0, 640, 480).visible);
+	EXPECT_FALSE(place_cursor(INT32_MIN, INT32_MIN, 31, 31, 640, 480).visible);
+	EXPECT_FALSE(place_cursor(INT32_MAX, INT32_MAX, 0, 0, 640, 480).visible);
+}
+
+TEST(VbeAfCursor, ColorPacking)
+{
+	EXPECT_EQ(cursor_color(8, 15, 200, 100), 15u); // palette index
+	EXPECT_EQ(cursor_color(15, 255, 255, 255), 0x7fffu);
+	EXPECT_EQ(cursor_color(15, 255, 0, 0), 0x7c00u);
+	EXPECT_EQ(cursor_color(16, 255, 255, 255), 0xffffu);
+	EXPECT_EQ(cursor_color(16, 0, 255, 0), 0x07e0u);
+	EXPECT_EQ(cursor_color(16, 0, 0, 255), 0x001fu);
+	EXPECT_EQ(cursor_color(32, 0x12, 0x34, 0x56), 0x123456u);
+}
+
 TEST(VbeAfModeInfo, PixelFormats)
 {
 	const auto m8 = make_mode_info({0x101, 640, 480, 8, 640, HaveLinearBuffer});
