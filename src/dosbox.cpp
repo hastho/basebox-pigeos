@@ -57,6 +57,7 @@
 #include "support.h"
 #include "timer.h"
 #include "tracy.h"
+#include "vbeaf.h"
 #include "video.h"
 
 bool shutdown_requested = false;
@@ -1212,6 +1213,29 @@ void DOSBOX_Init()
 	secprop->AddInitFunction(&MSCDEX_Init);
 	secprop->AddInitFunction(&DRIVES_Init);
 	secprop->AddInitFunction(&CDROM_Image_Init);
+
+	// BaseBox-native VBE/AF 2.0 driver (Z:\VBEAF.DRV)
+	secprop = control->AddSection_prop("vbeaf", &VBEAF_Init);
+
+	pbool = secprop->Add_bool("enabled", only_at_start, false);
+	pbool->Set_help(
+	        "Provide a VBE/AF 2.0 accelerator driver as Z:\\VBEAF.DRV and set\n"
+	        "VBEAF_PATH=Z:\\ (disabled by default). Programs using VBE/AF, such as\n"
+	        "Allegro, then get emulator-side accelerated 2D drawing.\n"
+	        "Requires 'machine = svga_s3'.");
+
+	pbool = secprop->Add_bool("accel2d", only_at_start, true);
+	pbool->Set_help(
+	        "Advertise 2D acceleration in the driver's video modes (enabled by default).\n"
+	        "Disable to test how programs behave without acceleration.");
+
+	pbool = secprop->Add_bool("strict_validation", only_at_start, true);
+	pbool->Set_help(
+	        "Log a warning for every rejected VBE/AF call (enabled by default).");
+
+	pbool = secprop->Add_bool("trace", only_at_start, false);
+	pbool->Set_help(
+	        "Log every VBE/AF call with its arguments and result (disabled by default).");
 #if C_IPX
 	secprop = control->AddSection_prop("ipx", &IPX_Init, changeable_at_runtime);
 	pbool = secprop->Add_bool("ipx", when_idle, false);
