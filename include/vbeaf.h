@@ -266,6 +266,7 @@ struct ModeDesc {
 	uint8_t bits_per_pixel = 0;
 	uint32_t pitch = 0;      // bytes per scan line
 	uint32_t attributes = 0; // Attribute bits
+	uint16_t max_buffers = 1; // full-screen buffers that fit in video memory
 };
 
 ModeInfo make_mode_info(const ModeDesc& mode);
@@ -326,6 +327,49 @@ const char* to_string(DrawResult result);
 DrawResult fill_rect(const Surface& surface, const ClipRect& clip,
                      int32_t left, int32_t top, int32_t width,
                      int32_t height, uint32_t color, Mix mix);
+
+// Horizontal span on line y from min(x1, x2) up to, not including,
+// max(x1, x2); clipped like fill_rect.
+DrawResult draw_scan(const Surface& surface, const ClipRect& clip, int32_t y,
+                     int32_t x1, int32_t x2, uint32_t color, Mix mix);
+
+// Line between two 16.16 fixed-point points, both endpoints included.
+// Coordinates are rounded to the nearest pixel; every pixel is clipped.
+DrawResult draw_line(const Surface& surface, const ClipRect& clip,
+                     int32_t x1, int32_t y1, int32_t x2, int32_t y2,
+                     uint32_t color, Mix mix);
+
+// A blit after clipping: copy width x height pixels from (src_x, src_y)
+// to (dst_x, dst_y).
+struct BlitRect {
+	int32_t src_x = 0;
+	int32_t src_y = 0;
+	int32_t dst_x = 0;
+	int32_t dst_y = 0;
+	int32_t width = 0;
+	int32_t height = 0;
+};
+
+// Clips the destination of a blit to the clip rectangle and the surface and
+// moves the source by the same amount. Returns Empty when nothing is left,
+// otherwise Drawn or Clipped with the remaining rectangle in out.
+DrawResult clip_blit(const Surface& surface, const ClipRect& clip,
+                     int32_t src_x, int32_t src_y, int32_t width,
+                     int32_t height, int32_t dst_x, int32_t dst_y,
+                     BlitRect& out);
+
+// Writes an image (rows of r.width pixels, image_pitch bytes apart) to the
+// already clipped destination of r, combining it with the mix. Rejected if
+// the destination is not entirely inside the surface.
+DrawResult put_image(const Surface& surface, const uint8_t* image,
+                     size_t image_pitch, const BlitRect& r, Mix mix);
+
+// Copy within the surface (BitBlt). Overlapping source and destination are
+// handled. Rejected if the clipped source is not entirely inside the
+// surface.
+DrawResult blit_rect(const Surface& surface, const ClipRect& clip,
+                     int32_t src_x, int32_t src_y, int32_t width,
+                     int32_t height, int32_t dst_x, int32_t dst_y, Mix mix);
 
 } // namespace VbeAf
 

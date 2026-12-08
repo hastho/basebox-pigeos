@@ -116,6 +116,113 @@ static void test_depth(int depth, int expect_accel)
 	}
 }
 
+
+/* M2: video bitmaps in a virtual screen, page flipping, blits within video
+ * memory and from memory, hline and line. */
+static int pattern_color(int depth, int x, int y)
+{
+	if (depth == 8) {
+		return 1 + (x * 3 + y * 7) % 254;
+	}
+	return makecol((x * 8) & 255, (y * 8) & 255, 128);
+}
+
+static void test_video_bitmaps(int depth)
+{
+	char what[160];
+	char file[16];
+	PALETTE pal;
+	BITMAP *page0, *page1, *vimage, *image;
+	int caps, x, y, ok, c1, c2, flip;
+
+	set_color_depth(depth);
+	if (set_gfx_mode(GFX_VBEAF, 640, 480, 0, 2 * 480 + 100) != 0) {
+		char err[ALLEGRO_ERROR_SIZE];
+		strcpy(err, allegro_error);
+		sprintf(what, "%d bpp: set_gfx_mode with virtual 640x1060: %s", depth, err);
+		check(0, what);
+		return;
+	}
+	caps = gfx_capabilities;
+	get_palette(pal);
+
+	page0  = create_video_bitmap(640, 480);
+	page1  = create_video_bitmap(640, 480);
+	vimage = create_video_bitmap(64, 32);
+	image  = create_bitmap(64, 32);
+	if (!page0 || !page1 || !vimage || !image) {
+		set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+		sprintf(what, "%d bpp: create two pages and an image in video memory", depth);
+		check(0, what);
+		return;
+	}
+	for (y = 0; y < 32; ++y) {
+		for (x = 0; x < 64; ++x) {
+			putpixel(image, x, y, pattern_color(depth, x, y));
+		}
+	}
+	c1 = makecol(255, 255, 0);
+	c2 = makecol(0, 255, 255);
+
+	blit(image, vimage, 0, 0, 0, 0, 64, 32); /* BitBltSys */
+	clear_to_color(page1, 0);
+	blit(vimage, page1, 0, 0, 10, 20, 64, 32); /* BitBlt */
+	hline(page1, 5, 100, 104, c1);              /* DrawScan */
+	line(page1, 200, 200, 260, 230, c2);        /* DrawLine */
+	flip = show_video_bitmap(page1);
+
+	ok = 1;
+	for (y = 0; y < 32 && ok; ++y) {
+		for (x = 0; x < 64 && ok; ++x) {
+			ok = getpixel(page1, 10 + x, 20 + y) == getpixel(image, x, y);
+		}
+	}
+	{
+		int line_ok = getpixel(page1, 200, 200) == c2 &&
+		              getpixel(page1, 260, 230) == c2;
+		int hline_ok = getpixel(page1, 5, 100) == c1 &&
+		               getpixel(page1, 104, 100) == c1 &&
+		               getpixel(page1, 4, 100) == 0 &&
+		               getpixel(page1, 105, 100) == 0;
+		int overlap_ok = 1;
+
+		/* overlapping copy within the page: 2 right, 1 down */
+		blit(page1, page1, 10, 20, 12, 21, 64, 32);
+		for (y = 0; y < 32 && overlap_ok; ++y) {
+			for (x = 0; x < 64 && overlap_ok; ++x) {
+				overlap_ok = getpixel(page1, 12 + x, 21 + y) ==
+				             getpixel(image, x, y);
+			}
+		}
+
+		sprintf(file, "VID%02d.BMP", depth);
+		save_bitmap(file, page1, pal);
+		show_video_bitmap(page0);
+
+		destroy_bitmap(image);
+		destroy_bitmap(vimage);
+		destroy_bitmap(page1);
+		destroy_bitmap(page0);
+		set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+
+		printf("INFO %d bpp virtual gfx_capabilities: %08x\n", depth, caps);
+		sprintf(what, "%d bpp: GFX_HW_VRAM_BLIT and GFX_HW_MEM_BLIT reported", depth);
+		check((caps & GFX_HW_VRAM_BLIT) && (caps & GFX_HW_MEM_BLIT), what);
+		sprintf(what, "%d bpp: GFX_HW_HLINE and GFX_HW_LINE reported", depth);
+		check((caps & GFX_HW_HLINE) && (caps & GFX_HW_LINE), what);
+		sprintf(what, "%d bpp: show_video_bitmap flips", depth);
+		check(flip == 0, what);
+		sprintf(what, "%d bpp: blit memory -> video -> page correct", depth);
+		check(ok, what);
+		sprintf(what, "%d bpp: overlapping blit within video memory (%s)", depth, file);
+		check(overlap_ok, what);
+		sprintf(what, "%d bpp: hline end inclusive, nothing beyond", depth);
+		check(hline_ok, what);
+		sprintf(what, "%d bpp: line endpoints", depth);
+		check(line_ok, what);
+	}
+}
+
 int main(int argc, char** argv)
 {
 	int expect_accel = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
@@ -132,6 +239,10 @@ int main(int argc, char** argv)
 	test_depth(32, expect_accel);
 
 	if (expect_accel) {
+		test_video_bitmaps(8);
+		test_video_bitmaps(16);
+		test_video_bitmaps(32);
+
 		set_color_depth(16);
 		ok = 1;
 		for (i = 0; i < 50 && ok; ++i) {

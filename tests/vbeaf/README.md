@@ -5,8 +5,10 @@
 (`VBEAF_PATH`, then `C:\VBEAF.DRV`), calls `PlugAndPlayInit` and `InitDriver`,
 lists the modes, and at 8, 16 and 32 bpp sets a mode, draws with `DrawRect`
 and checks the result by reading video memory back through the linear
-framebuffer. It prints one `PASS`/`FAIL` line per check and a summary; the
-exit code is the number of failed checks.
+framebuffer. The M2 part (#11) covers virtual screens and off-screen memory,
+multiple buffers, `BitBlt`, `BitBltSys`, `DrawScan`, `DrawLine` and the
+mode sets and arguments that must be rejected. It prints one `PASS`/`FAIL`
+line per check and a summary; the exit code is the number of failed checks.
 
 ## Build
 
@@ -35,14 +37,20 @@ aftest1 > c:\aftest1.txt
 exit
 ```
 
-Expected: `SUMMARY 45 checks, 0 failed`.
+Expected: `SUMMARY 70 checks, 0 failed` (M1 and M2 checks, including a
+DPMI selector with a small limit to test the DS check of `BitBltSys`).
 
 # Allegro 4.2 client test
 
 `alaftest.c` runs the same scenario through an unmodified Allegro 4.2.3.1
 (`GFX_VBEAF`): mode list, `set_gfx_mode` at 8, 16 and 32 bpp, the reported
 `gfx_capabilities` (`GFX_HW_FILL`, `GFX_HW_FILL_XOR`), `rectfill` checked
-with `getpixel`, screenshots `RECT08/16/32.BMP`, and 50 mode cycles.
+with `getpixel`, screenshots `RECT08/16/32.BMP`, and 50 mode cycles. For
+M2 it sets a virtual screen, creates two pages and an image as video
+bitmaps, and checks `blit` from memory and within video memory (also
+overlapping), `hline`, `line`, `show_video_bitmap` and the reported
+`GFX_HW_VRAM_BLIT`, `GFX_HW_MEM_BLIT`, `GFX_HW_HLINE` and `GFX_HW_LINE`
+(screenshots `VID08/16/32.BMP`).
 `alaftest noaccel` (with `accel2d = false`) expects Allegro to refuse every
 mode with "Hardware acceleration not available". Allegro's own
 `tests/afinfo.c` is a useful companion: it prints the driver header and
@@ -89,4 +97,4 @@ Copy `alaftest.exe` and `cwsdpmi.exe` to `C:`. Do not leave a copy of
 `VBEAF.DRV` there: Allegro looks in the program directory before
 `VBEAF_PATH`, so a stale copy would hide `Z:\VBEAF.DRV`.
 
-Expected: `SUMMARY 17 checks, 0 failed` (and `4 checks` for `noaccel`).
+Expected: `SUMMARY 38 checks, 0 failed` (and `4 checks` for `noaccel`).

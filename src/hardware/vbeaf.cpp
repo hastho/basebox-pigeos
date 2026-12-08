@@ -35,6 +35,7 @@
 #include "logging.h"
 #include "mem.h"
 #include "pci_bus.h"
+#include "pic.h"
 #include "regs.h"
 #include "setup.h"
 #include "vga.h"
@@ -121,12 +122,12 @@ ModeInfo make_mode_info(const ModeDesc& mode)
 	info.YResolution         = mode.height;
 	info.BytesPerScanLine    = static_cast<uint16_t>(mode.pitch);
 	info.BitsPerPixel        = mode.bits_per_pixel;
-	info.MaxBuffers          = 1;
+	info.MaxBuffers          = mode.max_buffers;
 	info.MaxBytesPerScanLine = static_cast<uint16_t>(mode.pitch);
 	info.MaxScanLineWidth    = mode.width;
 	info.LinBytesPerScanLine = static_cast<uint16_t>(mode.pitch);
-	info.BnkMaxBuffers       = 1;
-	info.LinMaxBuffers       = 1;
+	info.BnkMaxBuffers       = static_cast<uint8_t>(std::min<uint16_t>(mode.max_buffers, 0xff));
+	info.LinMaxBuffers       = static_cast<uint8_t>(std::min<uint16_t>(mode.max_buffers, 0xff));
 
 	struct Masks {
 		uint8_t r_size, r_pos, g_size, g_pos, b_size, b_pos, x_size, x_pos;
@@ -355,6 +356,268 @@ DrawResult fill_rect(const Surface& s, const ClipRect& clip, const int32_t left,
 	return clipped ? DrawResult::Clipped : DrawResult::Drawn;
 }
 
+
+// --- Pixel helpers --------------------------------------------------------
+
+static bool is_valid_surface(const Surface& s)
+{
+	const auto bpp = s.bytes_per_pixel;
+	return s.mem && (bpp == 1 || bpp == 2 || bpp == 4) && s.pitch != 0;
+}
+
+static inline uint32_t load_pixel(const uint8_t* p, const uint8_t bpp)
+{
+	switch (bpp) {
+	case 1: return p[0];
+	case 2: return static_cast<uint32_t>(p[0] | (p[1] << 8));
+	default:
+		return p[0] | (p[1] << 8) | (p[2] << 16) |
+		       (static_cast<uint32_t>(p[3]) << 24);
+	}
+}
+
+static inline void store_pixel(uint8_t* p, const uint8_t bpp, const uint32_t v)
+{
+	p[0] = static_cast<uint8_t>(v & 0xff);
+	if (bpp >= 2) {
+		p[1] = static_cast<uint8_t>((v >> 8) & 0xff);
+	}
+	if (bpp == 4) {
+		p[2] = static_cast<uint8_t>((v >> 16) & 0xff);
+		p[3] = static_cast<uint8_t>(v >> 24);
+	}
+}
+
+static inline uint32_t pixel_mask(const uint8_t bpp)
+{
+	return bpp == 1 ? 0xffu : (bpp == 2 ? 0xffffu : 0xffffffffu);
+}
+
+// Inclusive drawing bounds: the clip rectangle intersected with the surface.
+struct Bounds {
+	int64_t x1, y1, x2, y2;
+};
+
+static Bounds bounds_of(const Surface& s, const ClipRect& clip)
+{
+	return {std::max<int64_t>(clip.min_x, 0),
+	        std::max<int64_t>(clip.min_y, 0),
+	        std::min<int64_t>(clip.max_x, static_cast<int64_t>(s.width) - 1),
+	        std::min<int64_t>(clip.max_y, static_cast<int64_t>(s.height) - 1)};
+}
+
+// Byte offset just past pixel (x, y); used to check against mem_size.
+static inline uint64_t end_offset(const Surface& s, const int64_t x, const int64_t y)
+{
+	return static_cast<uint64_t>(y) * s.pitch +
+	       static_cast<uint64_t>(x + 1) * s.bytes_per_pixel;
+}
+
+// --- Scans and lines ------------------------------------------------------
+
+DrawResult draw_scan(const Surface& s, const ClipRect& clip, const int32_t y,
+                     const int32_t x1, const int32_t x2, const uint32_t color,
+                     const Mix mix)
+{
+	if (!is_valid_surface(s)) {
+		return DrawResult::Rejected;
+	}
+	const int64_t lo = std::min(x1, x2);
+	const int64_t hi = std::max(x1, x2); // exclusive
+	if (hi == lo) {
+		return DrawResult::Empty;
+	}
+	// Narrow the span to just beyond the surface so that its width fits
+	// fill_rect's 32-bit arguments; everything cut here is clipped anyway.
+	const int64_t nlo = std::max<int64_t>(lo, -1);
+	const int64_t nhi = std::min<int64_t>(hi, static_cast<int64_t>(s.width) + 1);
+	if (nhi <= nlo) {
+		return DrawResult::Empty;
+	}
+	const auto result = fill_rect(s, clip, static_cast<int32_t>(nlo), y,
+	                              static_cast<int32_t>(nhi - nlo), 1, color, mix);
+	if (result == DrawResult::Drawn && (nlo != lo || nhi != hi)) {
+		return DrawResult::Clipped;
+	}
+	return result;
+}
+
+DrawResult draw_line(const Surface& s, const ClipRect& clip, const int32_t fx1,
+                     const int32_t fy1, const int32_t fx2, const int32_t fy2,
+                     const uint32_t color, const Mix mix)
+{
+	if (!is_valid_surface(s)) {
+		return DrawResult::Rejected;
+	}
+	// 16.16 fixed point to the nearest pixel (floor of value + 0.5).
+	auto to_pixel = [](const int32_t v) {
+		const int64_t shifted = static_cast<int64_t>(v) + 0x8000;
+		return shifted >= 0 ? shifted / 0x10000
+		                    : -((-shifted + 0xffff) / 0x10000);
+	};
+	int64_t x        = to_pixel(fx1);
+	int64_t y        = to_pixel(fy1);
+	const int64_t xe = to_pixel(fx2);
+	const int64_t ye = to_pixel(fy2);
+
+	const auto b    = bounds_of(s, clip);
+	const auto bpp  = s.bytes_per_pixel;
+	const auto src  = color & pixel_mask(bpp);
+	const int64_t dx = xe > x ? xe - x : x - xe;
+	const int64_t dy = -(ye > y ? ye - y : y - ye);
+	const int64_t sx = x < xe ? 1 : -1;
+	const int64_t sy = y < ye ? 1 : -1;
+	int64_t err      = dx + dy;
+
+	bool drawn = false, clipped = false, rejected = false;
+	for (;;) {
+		if (x >= b.x1 && x <= b.x2 && y >= b.y1 && y <= b.y2) {
+			if (end_offset(s, x, y) > s.mem_size) {
+				rejected = true;
+			} else {
+				uint8_t* p = s.mem + static_cast<size_t>(y) * s.pitch +
+				             static_cast<size_t>(x) * bpp;
+				store_pixel(p, bpp, apply_mix(load_pixel(p, bpp), src, mix));
+				drawn = true;
+			}
+		} else {
+			clipped = true;
+		}
+		if (x == xe && y == ye) {
+			break;
+		}
+		const int64_t e2 = 2 * err;
+		if (e2 >= dy) {
+			err += dy;
+			x += sx;
+		}
+		if (e2 <= dx) {
+			err += dx;
+			y += sy;
+		}
+	}
+	if (rejected) {
+		return DrawResult::Rejected;
+	}
+	if (!drawn) {
+		return DrawResult::Empty;
+	}
+	return clipped ? DrawResult::Clipped : DrawResult::Drawn;
+}
+
+// --- Blits ----------------------------------------------------------------
+
+DrawResult clip_blit(const Surface& s, const ClipRect& clip, const int32_t src_x,
+                     const int32_t src_y, const int32_t width,
+                     const int32_t height, const int32_t dst_x,
+                     const int32_t dst_y, BlitRect& out)
+{
+	if (!is_valid_surface(s)) {
+		return DrawResult::Rejected;
+	}
+	if (width <= 0 || height <= 0) {
+		return DrawResult::Empty;
+	}
+	const auto b     = bounds_of(s, clip);
+	const int64_t x1 = dst_x;
+	const int64_t y1 = dst_y;
+	const int64_t x2 = x1 + width - 1;
+	const int64_t y2 = y1 + height - 1;
+
+	const int64_t cx1 = std::max(x1, b.x1);
+	const int64_t cy1 = std::max(y1, b.y1);
+	const int64_t cx2 = std::min(x2, b.x2);
+	const int64_t cy2 = std::min(y2, b.y2);
+	if (cx1 > cx2 || cy1 > cy2) {
+		return DrawResult::Empty;
+	}
+	const int64_t sx = static_cast<int64_t>(src_x) + (cx1 - x1);
+	const int64_t sy = static_cast<int64_t>(src_y) + (cy1 - y1);
+	if (sx < INT32_MIN || sx > INT32_MAX || sy < INT32_MIN || sy > INT32_MAX) {
+		return DrawResult::Rejected;
+	}
+	out.src_x  = static_cast<int32_t>(sx);
+	out.src_y  = static_cast<int32_t>(sy);
+	out.dst_x  = static_cast<int32_t>(cx1);
+	out.dst_y  = static_cast<int32_t>(cy1);
+	out.width  = static_cast<int32_t>(cx2 - cx1 + 1);
+	out.height = static_cast<int32_t>(cy2 - cy1 + 1);
+	const bool clipped = (cx1 != x1 || cy1 != y1 || cx2 != x2 || cy2 != y2);
+	return clipped ? DrawResult::Clipped : DrawResult::Drawn;
+}
+
+// True if the rectangle lies inside the surface and its memory.
+static bool rect_inside(const Surface& s, const int64_t x, const int64_t y,
+                        const int64_t w, const int64_t h)
+{
+	if (x < 0 || y < 0 || w <= 0 || h <= 0 || x + w > s.width ||
+	    y + h > s.height) {
+		return false;
+	}
+	return end_offset(s, x + w - 1, y + h - 1) <= s.mem_size;
+}
+
+DrawResult put_image(const Surface& s, const uint8_t* image,
+                     const size_t image_pitch, const BlitRect& r, const Mix mix)
+{
+	if (!is_valid_surface(s) || !image) {
+		return DrawResult::Rejected;
+	}
+	if (r.width <= 0 || r.height <= 0) {
+		return DrawResult::Empty;
+	}
+	const auto bpp       = s.bytes_per_pixel;
+	const auto row_bytes = static_cast<size_t>(r.width) * bpp;
+	if (image_pitch < row_bytes ||
+	    !rect_inside(s, r.dst_x, r.dst_y, r.width, r.height)) {
+		return DrawResult::Rejected;
+	}
+	for (int32_t row = 0; row < r.height; ++row) {
+		const uint8_t* src = image + static_cast<size_t>(row) * image_pitch;
+		uint8_t* dst = s.mem + static_cast<size_t>(r.dst_y + row) * s.pitch +
+		               static_cast<size_t>(r.dst_x) * bpp;
+		if (mix == Mix::Replace) {
+			memcpy(dst, src, row_bytes);
+			continue;
+		}
+		for (int32_t i = 0; i < r.width; ++i, src += bpp, dst += bpp) {
+			store_pixel(dst, bpp,
+			            apply_mix(load_pixel(dst, bpp), load_pixel(src, bpp), mix));
+		}
+	}
+	return DrawResult::Drawn;
+}
+
+DrawResult blit_rect(const Surface& s, const ClipRect& clip, const int32_t src_x,
+                     const int32_t src_y, const int32_t width,
+                     const int32_t height, const int32_t dst_x,
+                     const int32_t dst_y, const Mix mix)
+{
+	BlitRect r        = {};
+	const auto result = clip_blit(s, clip, src_x, src_y, width, height,
+	                              dst_x, dst_y, r);
+	if (result == DrawResult::Empty || result == DrawResult::Rejected) {
+		return result;
+	}
+	if (!rect_inside(s, r.src_x, r.src_y, r.width, r.height)) {
+		return DrawResult::Rejected;
+	}
+	// Copy the source first, so overlapping areas behave like a copy of
+	// the original pixels in every direction.
+	const auto bpp       = s.bytes_per_pixel;
+	const auto row_bytes = static_cast<size_t>(r.width) * bpp;
+	thread_local std::vector<uint8_t> tmp;
+	tmp.resize(row_bytes * static_cast<size_t>(r.height));
+	for (int32_t row = 0; row < r.height; ++row) {
+		memcpy(tmp.data() + static_cast<size_t>(row) * row_bytes,
+		       s.mem + static_cast<size_t>(r.src_y + row) * s.pitch +
+		               static_cast<size_t>(r.src_x) * bpp,
+		       row_bytes);
+	}
+	const auto written = put_image(s, tmp.data(), row_bytes, r, mix);
+	return written == DrawResult::Drawn ? result : written;
+}
+
 } // namespace VbeAf
 
 // ---------------------------------------------------------------------------
@@ -372,7 +635,7 @@ constexpr std::array<uint16_t, 9> candidate_modes = {
         0x112, 0x115, 0x118, // 32 bpp
 };
 
-// Functions with a non-null pointer after InitDriver (M1).
+// Functions with a non-null pointer after InitDriver.
 const std::vector<Fn> implemented_functions = {
         Fn::GetVideoModeInfo,
         Fn::SetVideoMode,
@@ -388,7 +651,11 @@ const std::vector<Fn> implemented_functions = {
         Fn::DisableDirectAccess,
         Fn::SetMix,
         Fn::SetClipRect,
+        Fn::DrawScan,
         Fn::DrawRect,
+        Fn::DrawLine,
+        Fn::BitBlt,
+        Fn::BitBltSys,
 };
 
 struct State {
@@ -409,6 +676,23 @@ struct State {
 	const ModeDesc* mode = nullptr;
 	ClipRect clip        = {};
 	Mix fore_mix         = Mix::Replace;
+
+	// Buffers: num_buffers buffers of buffer_lines lines each, stacked
+	// from the start of video memory; off-screen memory follows them.
+	uint32_t total_lines    = 0; // whole lines in video memory
+	uint32_t buffer_lines   = 0;
+	uint32_t num_buffers    = 0;
+	uint32_t active_buffer  = 0; // origin of all drawing coordinates
+	uint32_t visible_buffer = 0;
+	int32_t display_x       = 0; // display start within the visible buffer
+	int32_t display_y       = 0;
+
+	// waitVRT: the calling function is re-executed until the new display
+	// start has been latched (see wait_for_latch).
+	bool vsync_wait      = false;
+	uint32_t vsync_fn    = 0;
+	uint32_t vsync_esp   = 0;
+	double vsync_target  = 0.0;
 };
 
 State state = {};
@@ -510,17 +794,25 @@ const ModeDesc* find_mode(const uint16_t id)
 	return nullptr;
 }
 
+// Drawing surface: video memory from the active buffer's origin to the end,
+// so that off-screen memory is addressable below the buffers.
 Surface current_surface()
 {
 	Surface s = {};
 	if (!state.mode) {
 		return s;
 	}
-	s.mem             = vga.mem.linear;
-	s.mem_size        = vga.vmemsize;
+	const uint32_t origin_line = state.active_buffer * state.buffer_lines;
+	const size_t origin = static_cast<size_t>(origin_line) * state.mode->pitch;
+	if (origin_line >= state.total_lines || origin >= vga.vmemsize) {
+		return s;
+	}
+	s.mem             = vga.mem.linear + origin;
+	s.mem_size        = vga.vmemsize - origin;
 	s.pitch           = state.mode->pitch;
 	s.width           = state.mode->width;
-	s.height          = state.mode->height;
+	s.height          = static_cast<uint16_t>(
+                std::min<uint32_t>(state.total_lines - origin_line, 0xffff));
 	s.bytes_per_pixel = static_cast<uint8_t>(state.mode->bits_per_pixel / 8);
 	return s;
 }
@@ -528,6 +820,101 @@ Surface current_surface()
 void write_dc32(const uint32_t offset, const uint32_t value)
 {
 	mem_writed(state.dc_linear + offset, value);
+}
+
+// Publishes the active buffer's origin and off-screen range in the driver
+// structure. Off-screen Y coordinates are relative to the active buffer.
+void write_buffer_fields()
+{
+	const auto pitch       = state.mode->pitch;
+	const auto origin_line = state.active_buffer * state.buffer_lines;
+	const auto used_lines  = state.num_buffers * state.buffer_lines;
+	write_dc32(offsetof(DriverHeader, BufferEndX), state.mode->width - 1u);
+	write_dc32(offsetof(DriverHeader, BufferEndY), state.buffer_lines - 1);
+	write_dc32(offsetof(DriverHeader, OriginOffset), origin_line * pitch);
+	if (state.total_lines > used_lines) {
+		write_dc32(offsetof(DriverHeader, OffscreenOffset), used_lines * pitch);
+		write_dc32(offsetof(DriverHeader, OffscreenStartY), used_lines - origin_line);
+		write_dc32(offsetof(DriverHeader, OffscreenEndY),
+		           state.total_lines - 1 - origin_line);
+	} else {
+		write_dc32(offsetof(DriverHeader, OffscreenOffset), 0);
+		write_dc32(offsetof(DriverHeader, OffscreenStartY), 0);
+		write_dc32(offsetof(DriverHeader, OffscreenEndY), 0);
+	}
+}
+
+// Programs the CRTC start address for a buffer plus the display start
+// within it. Returns false, changing nothing, if the visible area would
+// extend past video memory.
+bool apply_display_start(const uint32_t buffer, const int32_t x, const int32_t y)
+{
+	if (x < 0 || y < 0 || x >= state.mode->width) {
+		return false;
+	}
+	const uint64_t line = static_cast<uint64_t>(buffer) * state.buffer_lines +
+	                      static_cast<uint64_t>(y);
+	if (line + state.mode->height > state.total_lines || line > 0xffff) {
+		return false;
+	}
+	// The VESA routine's retrace wait runs real-mode code, which is not
+	// possible from inside this call; waitVRT is handled by wait_for_latch.
+	VESA_SetDisplayStart(static_cast<uint16_t>(x), static_cast<uint16_t>(line), false);
+	return true;
+}
+
+// Length of the callback instruction (FE 38 nn nn) in every stub.
+constexpr uint32_t CallbackInsnSize = 4;
+
+// Makes the client execute the stub's callback instruction again, without
+// using up host time: the rest of the CPU slice is given up, as HLT does.
+// Interrupts are serviced between the repetitions.
+void repeat_call(const uint32_t index)
+{
+	reg_eip -= CallbackInsnSize;
+	reg_eax = index;
+	CPU_IODelayRemoved += CPU_Cycles;
+	CPU_Cycles = 0;
+}
+
+// waitVRT: DOSBox latches the display start once per frame, at the start
+// of vertical retrace. Wait until the latch after the change has happened,
+// so the client never draws into a buffer that is still being displayed.
+void wait_for_latch(const uint32_t index)
+{
+	const auto& d   = vga.draw.delay;
+	const auto now  = PIC_FullIndex();
+	if (d.vtotal <= 0.0) {
+		return;
+	}
+	auto target = d.framestart + d.vrstart;
+	while (target <= now) {
+		target += d.vtotal;
+	}
+	state.vsync_wait   = true;
+	state.vsync_fn     = index;
+	state.vsync_esp    = reg_esp;
+	state.vsync_target = target;
+	repeat_call(index);
+}
+
+// Continues a pending wait. Returns true if this callback was a repetition
+// of the waiting call (finished or not), false otherwise.
+bool continue_wait(const uint32_t index)
+{
+	if (!state.vsync_wait) {
+		return false;
+	}
+	if (index != state.vsync_fn || reg_esp != state.vsync_esp) {
+		state.vsync_wait = false; // a different call; abandon the wait
+		return false;
+	}
+	if (PIC_FullIndex() < state.vsync_target) {
+		repeat_call(index);
+	} else {
+		state.vsync_wait = false;
+	}
+	return true;
 }
 
 // --- Entry points ---------------------------------------------------------
@@ -612,12 +999,27 @@ void set_video_mode(const CallArgs& args)
 	if (!mode) {
 		return fail("unknown mode");
 	}
-	if (buffers > 1) {
-		return fail("multiple buffers not supported");
+	// The scan line length is fixed (no wide virtual screens); a virtual
+	// screen only adds lines. Buffers and off-screen memory share video
+	// memory.
+	const uint32_t total_lines = vga.vmemsize / mode->pitch;
+	uint32_t buffer_lines      = mode->height;
+	if (raw & ModeFlagVirtualScroll) {
+		if (virtual_x > mode->width) {
+			return fail("wide virtual screens not supported");
+		}
+		if (virtual_y > 0xffff) {
+			return fail("virtual height out of range");
+		}
+		buffer_lines = std::max<uint32_t>(buffer_lines,
+		                                  static_cast<uint32_t>(
+		                                          std::max(virtual_y, 0)));
 	}
-	if ((raw & ModeFlagVirtualScroll) &&
-	    (virtual_x > mode->width || virtual_y > mode->height)) {
-		return fail("virtual screen larger than the mode");
+	if (buffers < 1 || buffers > mode->max_buffers) {
+		return fail("invalid number of buffers");
+	}
+	if (static_cast<uint64_t>(buffers) * buffer_lines > total_lines) {
+		return fail("buffers do not fit in video memory");
 	}
 	if (crtc != 0) {
 		return fail("custom CRTC timings not supported");
@@ -633,22 +1035,24 @@ void set_video_mode(const CallArgs& args)
 		return fail("mode set failed");
 	}
 
-	state.mode     = mode;
-	state.clip     = {0, 0, mode->width - 1, mode->height - 1};
-	state.fore_mix = Mix::Replace;
+	state.mode           = mode;
+	state.clip           = {0, 0, mode->width - 1, mode->height - 1};
+	state.fore_mix       = Mix::Replace;
+	state.total_lines    = total_lines;
+	state.buffer_lines   = buffer_lines;
+	state.num_buffers    = static_cast<uint32_t>(buffers);
+	state.active_buffer  = 0;
+	state.visible_buffer = 0;
+	state.display_x      = 0;
+	state.display_y      = 0;
 
 	if (bpl_ptr) {
 		mem_writed(bpl_out, mode->pitch);
 	}
-	write_dc32(offsetof(DriverHeader, BufferEndX), mode->width - 1u);
-	write_dc32(offsetof(DriverHeader, BufferEndY), mode->height - 1u);
-	write_dc32(offsetof(DriverHeader, OriginOffset), 0);
-	write_dc32(offsetof(DriverHeader, OffscreenOffset), mode->pitch * mode->height);
-	write_dc32(offsetof(DriverHeader, OffscreenStartY), mode->height);
-	write_dc32(offsetof(DriverHeader, OffscreenEndY), mode->height - 1u);
+	write_buffer_fields();
 
-	trace(index, "(mode=%04x, v=%dx%d, buffers=%d) -> 0, pitch=%u",
-	      raw, virtual_x, virtual_y, buffers, mode->pitch);
+	trace(index, "(mode=%04x, v=%dx%d, buffers=%d) -> 0, pitch=%u, lines=%u/%u",
+	      raw, virtual_x, virtual_y, buffers, mode->pitch, buffer_lines, total_lines);
 	reg_eax = 0;
 }
 
@@ -661,25 +1065,56 @@ void restore_text_mode()
 
 void set_display_start(const CallArgs& args)
 {
-	const auto x = args.s32(1);
-	const auto y = args.s32(2);
-	// The VESA routine's retrace wait runs real-mode code, which is not
-	// possible from inside this protected-mode call, so waitVRT is ignored.
-	if (state.mode && x >= 0 && y >= 0 && x <= 0xffff && y <= 0xffff) {
-		VESA_SetDisplayStart(static_cast<uint16_t>(x),
-		                     static_cast<uint16_t>(y),
-		                     false);
+	constexpr auto index = static_cast<uint32_t>(Fn::SetDisplayStart);
+	const auto x         = args.s32(1);
+	const auto y         = args.s32(2);
+	if (!state.mode) {
+		reject(index, "no mode set");
+	} else if (!apply_display_start(state.visible_buffer, x, y)) {
+		reject(index, "display start outside video memory");
+	} else {
+		state.display_x = x;
+		state.display_y = y;
+		if (args.s32(3)) {
+			wait_for_latch(index);
+		}
 	}
-	trace(static_cast<uint32_t>(Fn::SetDisplayStart), "(x=%d, y=%d)", x, y);
+	trace(index, "(x=%d, y=%d, waitVRT=%d)", x, y, args.s32(3));
 }
 
-void set_buffer(const Fn fn, const CallArgs& args)
+void set_active_buffer(const CallArgs& args)
 {
-	const auto buffer = args.s32(1);
-	if (buffer != 0) {
-		reject(static_cast<uint32_t>(fn), "only buffer 0 exists");
+	constexpr auto index = static_cast<uint32_t>(Fn::SetActiveBuffer);
+	const auto buffer    = args.s32(1);
+	if (!state.mode) {
+		reject(index, "no mode set");
+	} else if (buffer < 0 || static_cast<uint32_t>(buffer) >= state.num_buffers) {
+		reject(index, "invalid buffer index");
+	} else {
+		state.active_buffer = static_cast<uint32_t>(buffer);
+		write_buffer_fields();
 	}
-	trace(static_cast<uint32_t>(fn), "(index=%d)", buffer);
+	trace(index, "(index=%d)", buffer);
+}
+
+void set_visible_buffer(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::SetVisibleBuffer);
+	const auto buffer    = args.s32(1);
+	if (!state.mode) {
+		reject(index, "no mode set");
+	} else if (buffer < 0 || static_cast<uint32_t>(buffer) >= state.num_buffers) {
+		reject(index, "invalid buffer index");
+	} else if (!apply_display_start(static_cast<uint32_t>(buffer),
+	                                state.display_x, state.display_y)) {
+		reject(index, "display start outside video memory");
+	} else {
+		state.visible_buffer = static_cast<uint32_t>(buffer);
+		if (args.s32(2)) {
+			wait_for_latch(index);
+		}
+	}
+	trace(index, "(index=%d, waitVRT=%d)", buffer, args.s32(2));
 }
 
 void set_palette_data(const CallArgs& args)
@@ -767,6 +1202,154 @@ void draw_rect(const CallArgs& args)
 	      to_string(result));
 }
 
+void draw_scan(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::DrawScan);
+	const auto color     = args.u32(1);
+	const auto y         = args.s32(2);
+	const auto x1        = args.s32(3);
+	const auto x2        = args.s32(4);
+	if (!state.mode) {
+		reject(index, "no mode set");
+		return;
+	}
+	const auto result = VbeAf::draw_scan(current_surface(), state.clip, y, x1,
+	                                     x2, color, state.fore_mix);
+	if (result == DrawResult::Rejected) {
+		reject(index, "outside video memory");
+	}
+	trace(index, "(color=%x, y=%d, x=%d..%d) -> %s", color, y, x1, x2,
+	      to_string(result));
+}
+
+void draw_line(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::DrawLine);
+	const auto color     = args.u32(1);
+	const auto x1        = args.s32(2);
+	const auto y1        = args.s32(3);
+	const auto x2        = args.s32(4);
+	const auto y2        = args.s32(5);
+	if (!state.mode) {
+		reject(index, "no mode set");
+		return;
+	}
+	const auto result = VbeAf::draw_line(current_surface(), state.clip, x1, y1,
+	                                     x2, y2, color, state.fore_mix);
+	if (result == DrawResult::Rejected) {
+		reject(index, "outside video memory");
+	}
+	trace(index, "(color=%x, %d.%04x,%d.%04x - %d.%04x,%d.%04x) -> %s", color,
+	      x1 >> 16, x1 & 0xffff, y1 >> 16, y1 & 0xffff, x2 >> 16,
+	      x2 & 0xffff, y2 >> 16, y2 & 0xffff, to_string(result));
+}
+
+// The op argument of the blit functions is a mix.
+bool blit_mix(const uint32_t index, const uint32_t op, Mix& mix)
+{
+	if (!is_valid_mix(op)) {
+		reject(index, "unsupported mix");
+		return false;
+	}
+	mix = static_cast<Mix>(op);
+	return true;
+}
+
+void bit_blt(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::BitBlt);
+	const auto left      = args.s32(1);
+	const auto top       = args.s32(2);
+	const auto width     = args.s32(3);
+	const auto height    = args.s32(4);
+	const auto dst_left  = args.s32(5);
+	const auto dst_top   = args.s32(6);
+	const auto op        = args.u32(7);
+	Mix mix              = Mix::Replace;
+	if (!state.mode) {
+		reject(index, "no mode set");
+		return;
+	}
+	if (!blit_mix(index, op, mix)) {
+		return;
+	}
+	const auto result = blit_rect(current_surface(), state.clip, left, top,
+	                              width, height, dst_left, dst_top, mix);
+	if (result == DrawResult::Rejected) {
+		reject(index, "source or destination outside video memory");
+	}
+	trace(index, "(%d,%d %dx%d -> %d,%d, op=%u) -> %s", left, top, width,
+	      height, dst_left, dst_top, op, to_string(result));
+}
+
+void bit_blt_sys(const CallArgs& args)
+{
+	constexpr auto index = static_cast<uint32_t>(Fn::BitBltSys);
+	const auto src_addr  = args.u32(1);
+	const auto src_pitch = args.s32(2);
+	const auto src_left  = args.s32(3);
+	const auto src_top   = args.s32(4);
+	const auto width     = args.s32(5);
+	const auto height    = args.s32(6);
+	const auto dst_left  = args.s32(7);
+	const auto dst_top   = args.s32(8);
+	const auto op        = args.u32(9);
+	Mix mix              = Mix::Replace;
+
+	auto done = [&](const char* result) {
+		trace(index, "(src=%08x pitch=%d, %d,%d %dx%d -> %d,%d, op=%u) -> %s",
+		      src_addr, src_pitch, src_left, src_top, width, height,
+		      dst_left, dst_top, op, result);
+	};
+	if (!state.mode) {
+		reject(index, "no mode set");
+		return done("rejected");
+	}
+	if (!blit_mix(index, op, mix)) {
+		return done("rejected");
+	}
+	if (src_pitch <= 0 || src_left < 0 || src_top < 0) {
+		reject(index, "invalid source pitch or position");
+		return done("rejected");
+	}
+
+	// Clip the destination first; only the matching part of the source
+	// is read, and every row of it must lie inside DS.
+	const auto surface = current_surface();
+	BlitRect r         = {};
+	const auto clipped = clip_blit(surface, state.clip, src_left, src_top,
+	                               width, height, dst_left, dst_top, r);
+	if (clipped == DrawResult::Empty || clipped == DrawResult::Rejected) {
+		if (clipped == DrawResult::Rejected) {
+			reject(index, "destination outside video memory");
+		}
+		return done(to_string(clipped));
+	}
+	const auto bpp       = surface.bytes_per_pixel;
+	const auto row_bytes = static_cast<uint32_t>(r.width) * bpp;
+	thread_local std::vector<uint8_t> image;
+	image.resize(static_cast<size_t>(row_bytes) * static_cast<size_t>(r.height));
+	for (int32_t row = 0; row < r.height; ++row) {
+		const uint64_t offset = static_cast<uint64_t>(src_addr) +
+		                        static_cast<uint64_t>(r.src_y + row) *
+		                                static_cast<uint64_t>(src_pitch) +
+		                        static_cast<uint64_t>(r.src_x) * bpp;
+		PhysPt linear = 0;
+		if (offset > UINT32_MAX ||
+		    !ds_range(static_cast<uint32_t>(offset), row_bytes, linear)) {
+			reject(index, "source outside DS");
+			return done("rejected");
+		}
+		MEM_BlockRead(linear, image.data() + static_cast<size_t>(row) * row_bytes,
+		              row_bytes);
+	}
+	const auto written = put_image(surface, image.data(), row_bytes, r, mix);
+	if (written == DrawResult::Rejected) {
+		reject(index, "destination outside video memory");
+	}
+	done(to_string(written == DrawResult::Drawn ? clipped : written));
+}
+
 Bitu vbeaf_callback()
 {
 	const uint32_t index = reg_eax;
@@ -786,6 +1369,10 @@ Bitu vbeaf_callback()
 		return CBRET_NONE;
 	}
 
+	if (continue_wait(index)) {
+		return CBRET_NONE;
+	}
+
 	const CallArgs args;
 	const auto fn = static_cast<Fn>(index);
 
@@ -801,8 +1388,8 @@ Bitu vbeaf_callback()
 	case Fn::SetVideoMode: set_video_mode(args); break;
 	case Fn::RestoreTextMode: restore_text_mode(); break;
 	case Fn::SetDisplayStart: set_display_start(args); break;
-	case Fn::SetActiveBuffer:
-	case Fn::SetVisibleBuffer: set_buffer(fn, args); break;
+	case Fn::SetActiveBuffer: set_active_buffer(args); break;
+	case Fn::SetVisibleBuffer: set_visible_buffer(args); break;
 	case Fn::GetDisplayStartStatus:
 		trace(index, "() -> 1");
 		reg_eax = 1;
@@ -817,7 +1404,11 @@ Bitu vbeaf_callback()
 		break;
 	case Fn::SetMix: set_mix(args); break;
 	case Fn::SetClipRect: set_clip_rect(args); break;
+	case Fn::DrawScan: draw_scan(args); break;
 	case Fn::DrawRect: draw_rect(args); break;
+	case Fn::DrawLine: draw_line(args); break;
+	case Fn::BitBlt: bit_blt(args); break;
+	case Fn::BitBltSys: bit_blt_sys(args); break;
 	default:
 		// Not relocated by InitDriver, so a well-behaved client never
 		// gets here.
@@ -854,11 +1445,19 @@ std::vector<ModeDesc> collect_modes(const bool accel2d)
 		default: continue;
 		}
 		m.pitch = static_cast<uint32_t>(m.width) * (m.bits_per_pixel / 8);
-		if (m.pitch * m.height > vga.vmemsize) {
+		const uint32_t buffers = vga.vmemsize / (m.pitch * m.height);
+		if (buffers == 0) {
 			continue;
 		}
-		m.attributes = HaveBankedBuffer | HaveLinearBuffer |
-		               (accel2d ? HaveAccel2D : 0);
+		m.max_buffers = static_cast<uint16_t>(std::min<uint32_t>(buffers, 0xffff));
+		m.attributes = static_cast<uint32_t>(HaveVirtualScroll) |
+		               HaveBankedBuffer | HaveLinearBuffer;
+		if (buffers > 1) {
+			m.attributes |= HaveMultiBuffer;
+		}
+		if (accel2d) {
+			m.attributes |= HaveAccel2D;
+		}
 		modes.push_back(m);
 	}
 	return modes;
