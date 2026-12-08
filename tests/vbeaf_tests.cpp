@@ -508,11 +508,40 @@ TEST_F(FillTest, LineExtremeCoordinatesStayInside)
 	EXPECT_EQ(draw_line(surface, clip, INT32_MIN, INT32_MIN, INT32_MAX, INT32_MAX,
 	                    0xffff, Mix::Replace),
 	          DrawResult::Clipped);
-	for (int i = 0; i < 8; ++i) {
-		EXPECT_EQ(pixel(i, i), 0xffffu);
+	// The truncated 16.16 step of the DDA drifts by up to a pixel over
+	// 65536 steps: the visible part stays within one pixel of the diagonal.
+	int drawn = 0;
+	for (int y = 0; y < 8; ++y) {
+		for (int x = 0; x < 8; ++x) {
+			if (pixel(x, y) != 0) {
+				EXPECT_LE(std::abs(x - y), 1) << x << "," << y;
+				++drawn;
+			}
+		}
 	}
-	EXPECT_EQ(count_nonzero(), 8u * 2u);
+	EXPECT_GE(drawn, 7);
 	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, LineMatchesStubDdaOnTies)
+{
+	// Slope 1/2: every second minor coordinate lies exactly halfway and is
+	// rounded up (floor of value + 0.5), as the FreeBE/AF stub does.
+	make(8, 4, 1);
+	EXPECT_EQ(draw_line(surface, clip, fx(0), fx(0), fx(6), fx(3), 1, Mix::Replace),
+	          DrawResult::Drawn);
+	const int expect_y[7] = {0, 1, 1, 2, 2, 3, 3};
+	for (int x = 0; x < 7; ++x) {
+		EXPECT_EQ(pixel(x, expect_y[x]), 1u) << x;
+	}
+	EXPECT_EQ(count_nonzero(), 7u);
+	// Drawn backwards, the halfway points round up as well: same pixels.
+	make(8, 4, 1);
+	draw_line(surface, clip, fx(6), fx(3), fx(0), fx(0), 1, Mix::Replace);
+	const int back_y[7] = {0, 1, 1, 2, 2, 3, 3};
+	for (int x = 0; x < 7; ++x) {
+		EXPECT_EQ(pixel(x, back_y[x]), 1u) << x;
+	}
 }
 
 TEST_F(FillTest, LineXorAndMemoryLimit)
@@ -695,6 +724,137 @@ TEST_F(FillTest, PutImage)
 	EXPECT_EQ(put_image(surface, image.data(), 6, r, Mix::Replace),
 	          DrawResult::Rejected);
 	EXPECT_EQ(put_image(surface, nullptr, 6, r, Mix::Replace), DrawResult::Rejected);
+	EXPECT_EQ(snapshot(), before);
+	EXPECT_TRUE(guards_intact());
+}
+
+// --- Transparent blits -----------------------------------------------------
+
+TEST_F(FillTest, TransparentBlitSkipsKeyAtAllDepths)
+{
+	for (const uint8_t bpp : {1, 2, 4}) {
+		make(8, 4, bpp);
+		const uint32_t key   = 0x11223344u & (bpp == 4 ? 0xffffffffu : (bpp == 2 ? 0xffffu : 0xffu));
+		const uint32_t other = 0x55667788u & (bpp == 4 ? 0xffffffffu : (bpp == 2 ? 0xffffu : 0xffu));
+		set_pixel(0, 0, key);
+		set_pixel(1, 0, other);
+		set_pixel(2, 0, key);
+		set_pixel(3, 0, other);
+		for (int x = 0; x < 4; ++x) {
+			set_pixel(x, 2, 0x99999999u);
+		}
+		// The key has bits above the depth set: they must be ignored.
+		EXPECT_EQ(blit_rect(surface, clip, 0, 0, 4, 1, 0, 2, Mix::Replace,
+		                    key | (bpp == 4 ? 0 : 0xab000000u)),
+		          DrawResult::Drawn);
+		const uint32_t keep = 0x99999999u & (bpp == 4 ? 0xffffffffu : (bpp == 2 ? 0xffffu : 0xffu));
+		EXPECT_EQ(pixel(0, 2), keep) << "bpp " << int(bpp);
+		EXPECT_EQ(pixel(1, 2), other) << "bpp " << int(bpp);
+		EXPECT_EQ(pixel(2, 2), keep) << "bpp " << int(bpp);
+		EXPECT_EQ(pixel(3, 2), other) << "bpp " << int(bpp);
+		EXPECT_TRUE(guards_intact());
+	}
+}
+
+TEST_F(FillTest, TransparentBlitOverlapsAndClips)
+{
+	make(12, 12, 1);
+	fill_pattern();
+	// Make every second source pixel transparent.
+	for (int y = 3; y < 8; ++y) {
+		for (int x = 3; x < 9; x += 2) {
+			set_pixel(x, y, 0);
+		}
+	}
+	const auto before = snapshot();
+	auto at = [&](int x, int y) { return before[static_cast<size_t>(y * 12 + x)]; };
+	EXPECT_EQ(blit_rect(surface, clip, 3, 3, 6, 5, 4, 4, Mix::Replace, 0u),
+	          DrawResult::Drawn);
+	for (int y = 0; y < 5; ++y) {
+		for (int x = 0; x < 6; ++x) {
+			const auto src = at(3 + x, 3 + y);
+			const auto old = at(4 + x, 4 + y);
+			EXPECT_EQ(pixel(4 + x, 4 + y), src == 0 ? old : src)
+			        << x << "," << y;
+		}
+	}
+	clip = {5, 5, 5, 5};
+	EXPECT_EQ(blit_rect(surface, clip, 0, 0, 12, 12, 0, 0, Mix::Xor, 0u),
+	          DrawResult::Clipped);
+	EXPECT_TRUE(guards_intact());
+}
+
+// --- Mono images -----------------------------------------------------------
+
+TEST_F(FillTest, MonoImageBitOrderAndColors)
+{
+	make(18, 2, 2);
+	const uint8_t bits[] = {0xa0, 0x01}; // 1010 0000 0000 0001
+	const BlitRect r     = {0, 0, 1, 0, 16, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 2, 0, r, 0x1111, Mix::Replace,
+	                         0x2222, Mix::Replace),
+	          DrawResult::Drawn);
+	EXPECT_EQ(pixel(1, 0), 0x1111u);
+	EXPECT_EQ(pixel(2, 0), 0x2222u);
+	EXPECT_EQ(pixel(3, 0), 0x1111u);
+	EXPECT_EQ(pixel(4, 0), 0x2222u);
+	EXPECT_EQ(pixel(15, 0), 0x2222u);
+	EXPECT_EQ(pixel(0, 0), 0u); // destination starts at x = 1
+	EXPECT_TRUE(guards_intact());
+}
+
+TEST_F(FillTest, MonoImageTransparentBackgroundAndMixes)
+{
+	make(8, 2, 1);
+	fill_rect(surface, clip, 0, 0, 8, 2, 0x0f, Mix::Replace);
+	const uint8_t bits[] = {0xc3}; // 1100 0011
+	const BlitRect r     = {0, 0, 0, 0, 8, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 1, 0, r, 0xf0, Mix::Replace, 0x00,
+	                         Mix::Nop),
+	          DrawResult::Drawn);
+	EXPECT_EQ(pixel(0, 0), 0xf0u);
+	EXPECT_EQ(pixel(2, 0), 0x0fu); // background untouched
+	EXPECT_EQ(pixel(7, 0), 0xf0u);
+	const BlitRect r2 = {0, 0, 0, 1, 8, 1};
+	put_mono_image(surface, bits, 1, 0, r2, 0xff, Mix::Xor, 0xff, Mix::And);
+	EXPECT_EQ(pixel(0, 1), 0xf0u); // 0x0f ^ 0xff
+	EXPECT_EQ(pixel(2, 1), 0x0fu); // 0x0f & 0xff
+}
+
+TEST_F(FillTest, MonoImageBitOffsetAndPitch)
+{
+	make(8, 3, 1);
+	// Two rows, pitch 2; draw bits 5..10 of each row.
+	const uint8_t bits[] = {0x04, 0x20, // 0000 0100 0010 0000
+	                        0x02, 0x00};
+	const BlitRect r     = {0, 0, 1, 1, 6, 2};
+	EXPECT_EQ(put_mono_image(surface, bits, 2, 5, r, 7, Mix::Replace, 0, Mix::Nop),
+	          DrawResult::Drawn);
+	EXPECT_EQ(pixel(1, 1), 7u); // bit 5 of row 0
+	EXPECT_EQ(pixel(6, 1), 7u); // bit 10 of row 0
+	EXPECT_EQ(pixel(2, 2), 7u); // bit 6 of row 1
+	EXPECT_EQ(count_nonzero(), 3u);
+}
+
+TEST_F(FillTest, MonoImageRejectsBadLayoutAndDestination)
+{
+	make(8, 4, 4);
+	const uint8_t bits[] = {0xff, 0xff};
+	const auto before    = snapshot();
+	BlitRect r           = {0, 0, 0, 0, 9, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 1, 0, r, 1, Mix::Replace, 2, Mix::Replace),
+	          DrawResult::Rejected); // 9 bits in a 1-byte row
+	r = {0, 0, 0, 0, 4, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 1, 5, r, 1, Mix::Replace, 2, Mix::Replace),
+	          DrawResult::Rejected); // bits 5..8 do not fit either
+	r = {0, 0, 6, 0, 4, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 2, 0, r, 1, Mix::Replace, 2, Mix::Replace),
+	          DrawResult::Rejected); // destination past the right edge
+	EXPECT_EQ(put_mono_image(surface, nullptr, 2, 0, r, 1, Mix::Replace, 2, Mix::Replace),
+	          DrawResult::Rejected);
+	r = {0, 0, 0, 0, 0, 1};
+	EXPECT_EQ(put_mono_image(surface, bits, 2, 0, r, 1, Mix::Replace, 2, Mix::Replace),
+	          DrawResult::Empty);
 	EXPECT_EQ(snapshot(), before);
 	EXPECT_TRUE(guards_intact());
 }

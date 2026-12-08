@@ -7,7 +7,9 @@ lists the modes, and at 8, 16 and 32 bpp sets a mode, draws with `DrawRect`
 and checks the result by reading video memory back through the linear
 framebuffer. The M2 part (#11) covers virtual screens and off-screen memory,
 multiple buffers, `BitBlt`, `BitBltSys`, `DrawScan`, `DrawLine` and the
-mode sets and arguments that must be rejected. It prints one `PASS`/`FAIL`
+mode sets and arguments that must be rejected. The M3 part (#14) covers
+`PutMonoImage` (transparent and solid background, source offsets) and the
+transparent blits `SrcTransBlt` and `SrcTransBltSys`. It prints one `PASS`/`FAIL`
 line per check and a summary; the exit code is the number of failed checks.
 
 ## Build
@@ -37,8 +39,9 @@ aftest1 > c:\aftest1.txt
 exit
 ```
 
-Expected: `SUMMARY 70 checks, 0 failed` (M1 and M2 checks, including a
-DPMI selector with a small limit to test the DS check of `BitBltSys`).
+Expected: `SUMMARY 80 checks, 0 failed` (M1 to M3 checks, including a
+DPMI selector with a small limit to test the DS checks of `BitBltSys`,
+`SrcTransBltSys` and `PutMonoImage`).
 
 # Allegro 4.2 client test
 
@@ -50,7 +53,11 @@ M2 it sets a virtual screen, creates two pages and an image as video
 bitmaps, and checks `blit` from memory and within video memory (also
 overlapping), `hline`, `line`, `show_video_bitmap` and the reported
 `GFX_HW_VRAM_BLIT`, `GFX_HW_MEM_BLIT`, `GFX_HW_HLINE` and `GFX_HW_LINE`
-(screenshots `VID08/16/32.BMP`).
+(screenshots `VID08/16/32.BMP`). For M3 it draws sprites with `draw_sprite`
+and `masked_blit` from memory and from video memory, and text with
+`textout_ex` on transparent and solid backgrounds, compared with Allegro's
+software rendering of the same text, and checks `GFX_HW_VRAM_BLIT_MASKED`,
+`GFX_HW_MEM_BLIT_MASKED` and `GFX_HW_GLYPH` (screenshots `SPR08/16/32.BMP`).
 `alaftest noaccel` (with `accel2d = false`) expects Allegro to refuse every
 mode with "Hardware acceleration not available". Allegro's own
 `tests/afinfo.c` is a useful companion: it prints the driver header and
@@ -97,4 +104,73 @@ Copy `alaftest.exe` and `cwsdpmi.exe` to `C:`. Do not leave a copy of
 `VBEAF.DRV` there: Allegro looks in the program directory before
 `VBEAF_PATH`, so a stale copy would hide `Z:\VBEAF.DRV`.
 
-Expected: `SUMMARY 38 checks, 0 failed` (and `4 checks` for `noaccel`).
+Expected: `SUMMARY 62 checks, 0 failed` (and `4 checks` for `noaccel`).
+
+# Pixel reference: FreeBE/AF stub driver
+
+`alafcmp.c` (DJGPP + Allegro, built like `alaftest`) draws one deterministic
+sequence at 640x480 in 8, 16 and 32 bpp through Allegro's VBE/AF driver:
+fills, horizontal lines, lines in all octants, XOR mode, a clip rectangle,
+blits within and into video memory (overlapping and clipped), sprites with
+transparent pixels from memory and video memory, and text with transparent
+and solid backgrounds, clipped at the edges. It dumps the visible screen to
+`CMP08.RAW`, `CMP16.RAW` and `CMP32.RAW`, and records the driver name and
+`gfx_capabilities` per depth in `CMPCAPS.TXT`.
+
+Run it twice, then compare on the host:
+
+1. With BaseBox's driver: `[vbeaf] enabled = true`, no `VBEAF.DRV` in the
+   program directory.
+2. With the FreeBE/AF stub: `[vbeaf] enabled = false`, the stub's
+   `VBEAF.DRV` in the program directory (it runs on top of the emulated
+   S3's VESA BIOS).
+
+       python3 cmpdump.py <dumps 1> <dumps 2> [--png <dir>]
+
+Expected: `identical` at all three depths. Both drivers report every
+function the sequence uses; the stub additionally reports the pattern fill
+functions, which the sequence does not use.
+
+## Building the stub driver
+
+FreeBE/AF 1.2 sources: <https://shawnhargreaves.com/freebe/freebs12.zip>.
+Its terms: "Both the driver binaries and sources may be distributed and
+modified without restriction." The binary package contains only an
+installer, so the stub is built from source with the DJGPP cross compiler.
+The 1999 sources need three changes for GCC 12 (keep a copy of the
+originals and record them as a patch):
+
+1. `helper.c`: inline assembly lists its input registers as clobbered,
+   which GCC 12 rejects ("impossible constraints"). Make those registers
+   read-write operands on local variables instead, pass the `"m"` operands
+   of `allocate_selector` as variables, and read `%c` arguments with
+   `va_arg(ap, int)`.
+2. `stub/driver.c`: the top-level `asm` block for `SetBank32` is one string
+   literal spanning many lines; quote each line separately and turn the `#`
+   comments into C comments.
+3. `drvgen.c`: it always links its inputs by calling `ld`, which does not
+   exist in DOS. Change `argc > 5` to `argc > 6` so that one object that
+   is already linked into a single section is used as it is.
+
+Build (on the host, with the cross tools first in `PATH`):
+
+    CF="-O2 -march=i486 -fomit-frame-pointer -Wall -Wno-attributes -fcommon \
+        -fgnu89-inline -fno-tree-loop-distribute-patterns -fno-ident"
+    gcc -x assembler-with-cpp -o start.o -c start.s
+    gcc $CF -o helper.o -c helper.c
+    cd stub
+    gcc $CF -I.. -o driver.o -c driver.c
+    gcc $CF -I.. -o drvhdr.o -c drvhdr.c
+    ld -X -S -r -o stub.o ../start.o ../helper.o driver.o -T ../drv.ld
+    gcc -O2 -I.. -o drvgen.exe ../drvgen.c drvhdr.o
+
+`-fno-ident` keeps the `.comment` section out (the driver must be one
+section), and `-fno-tree-loop-distribute-patterns` keeps GCC from calling
+`memset`/`memcpy`, which the driver cannot link. Then, in BaseBox with
+`cwsdpmi.exe` in the same directory:
+
+    drvgen vbeaf.drv OemExt PlugAndPlayInit StartDriver stub.o
+
+The result is a 19688-byte `VBEAF.DRV`; Allegro's `afinfo` lists it as
+"FreeBE/AF stub driver implementation v1.2" with 17 modes, and `alaftest`
+passes against it as well.
