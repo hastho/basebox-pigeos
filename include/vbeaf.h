@@ -32,8 +32,10 @@
 //
 // The parts below are free of emulator state so they can be unit-tested.
 
+#include <array>
 #include <cstddef>
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <vector>
 
@@ -274,6 +276,7 @@ ModeInfo make_mode_info(const ModeDesc& mode);
 struct ImageParams {
 	std::vector<ModeDesc> modes = {};
 	uint32_t total_memory_kb = 0;
+	uint32_t linear_size_kb  = 0; // LinearSize; 0 = total_memory_kb
 	uint32_t linear_base = 0;
 	uint16_t callback_number = 0;
 };
@@ -333,8 +336,11 @@ DrawResult fill_rect(const Surface& surface, const ClipRect& clip,
 DrawResult draw_scan(const Surface& surface, const ClipRect& clip, int32_t y,
                      int32_t x1, int32_t x2, uint32_t color, Mix mix);
 
-// Line between two 16.16 fixed-point points, both endpoints included.
-// Coordinates are rounded to the nearest pixel; every pixel is clipped.
+// Line between two 16.16 fixed-point points, both endpoints included, drawn
+// with the same DDA as the FreeBE/AF stub driver (the pixel reference): one
+// pixel per step along the major axis, the minor coordinate advanced by a
+// truncated 16.16 step and rounded to the nearest pixel. Every pixel is
+// clipped.
 DrawResult draw_line(const Surface& surface, const ClipRect& clip,
                      int32_t x1, int32_t y1, int32_t x2, int32_t y2,
                      uint32_t color, Mix mix);
@@ -359,17 +365,69 @@ DrawResult clip_blit(const Surface& surface, const ClipRect& clip,
                      BlitRect& out);
 
 // Writes an image (rows of r.width pixels, image_pitch bytes apart) to the
-// already clipped destination of r, combining it with the mix. Rejected if
-// the destination is not entirely inside the surface.
+// already clipped destination of r, combining it with the mix. Source
+// pixels equal to the transparent colour (at the surface's depth) are
+// skipped. Rejected if the destination is not entirely inside the surface.
 DrawResult put_image(const Surface& surface, const uint8_t* image,
-                     size_t image_pitch, const BlitRect& r, Mix mix);
+                     size_t image_pitch, const BlitRect& r, Mix mix,
+                     std::optional<uint32_t> transparent = std::nullopt);
+
+// Writes a 1 bpp image to the already clipped destination of r. Pixel i of
+// row n is bit (bit_offset + i) of the row starting at bits + n * pitch,
+// most significant bit first. Set bits use the fore colour and mix, clear
+// bits the back colour and mix (Mix::Nop leaves them unchanged). Rejected
+// if the destination is not entirely inside the surface.
+DrawResult put_mono_image(const Surface& surface, const uint8_t* bits,
+                          size_t pitch, uint32_t bit_offset, const BlitRect& r,
+                          uint32_t fore, Mix fore_mix, uint32_t back,
+                          Mix back_mix);
 
 // Copy within the surface (BitBlt). Overlapping source and destination are
 // handled. Rejected if the clipped source is not entirely inside the
 // surface.
 DrawResult blit_rect(const Surface& surface, const ClipRect& clip,
                      int32_t src_x, int32_t src_y, int32_t width,
-                     int32_t height, int32_t dst_x, int32_t dst_y, Mix mix);
+                     int32_t height, int32_t dst_x, int32_t dst_y, Mix mix,
+                     std::optional<uint32_t> transparent = std::nullopt);
+
+// --- Hardware cursor ------------------------------------------------------
+//
+// The AF cursor (AF_CURSOR) is 32x32: 32 rows of XOR mask, then 32 rows of
+// AND mask, 4 bytes per row with the leftmost pixel in the highest bit of
+// the first byte, then the hotspot (hotX, hotY). Pixel meaning:
+//   AND=1 XOR=1 foreground   AND=1 XOR=0 background
+//   AND=0 XOR=1 inverted     AND=0 XOR=0 transparent
+// It is shown with the S3 cursor overlay: a 64x64 pattern of 2-bit pixels
+// (A, B), 16 bytes per row, each group of 16 pixels stored as A (2 bytes)
+// then B (2 bytes), highest bit first. A = NOT AND, B = XOR; pixels outside
+// the 32x32 image are transparent (A=1, B=0).
+
+constexpr int CursorSize             = 32;
+constexpr size_t AfCursorBytes       = 32 * 4 * 2 + 2 * 4;
+constexpr size_t CursorPatternBytes  = 64 * 64 * 2 / 8;
+using CursorPattern = std::array<uint8_t, CursorPatternBytes>;
+
+// Converts an AF_CURSOR (AfCursorBytes bytes) to the S3 overlay pattern.
+CursorPattern build_cursor_pattern(const uint8_t* af_cursor);
+
+// Where the overlay shows a cursor whose hotspot is at (x, y) on a
+// width x height screen: origin of the visible part, and how many pattern
+// pixels are cut off at the left and top. Not visible if no pixel of the
+// 32x32 image is on screen.
+struct CursorPlacement {
+	bool visible       = false;
+	uint16_t origin_x  = 0;
+	uint16_t origin_y  = 0;
+	uint8_t pattern_x  = 0;
+	uint8_t pattern_y  = 0;
+};
+CursorPlacement place_cursor(int32_t x, int32_t y, uint32_t hot_x,
+                             uint32_t hot_y, uint16_t width, uint16_t height);
+
+// The cursor colour in the mode's pixel format: at 8 bpp red is a palette
+// index; at 15, 16 and 32 bpp the RGB triple is packed (1555, 565, 8888).
+uint32_t cursor_color(uint8_t bits_per_pixel, uint8_t red, uint8_t green,
+                      uint8_t blue);
 
 } // namespace VbeAf
 

@@ -109,7 +109,8 @@ static void test_depth(int depth, int expect_accel)
 		check((caps & GFX_HW_FILL) != 0, what);
 		sprintf(what, "%d bpp: GFX_HW_FILL_XOR reported", depth);
 		check((caps & GFX_HW_FILL_XOR) != 0, what);
-		sprintf(what, "%d bpp: no hardware cursor reported (not in M1)", depth);
+		/* GFX_HW_CURSOR is only set once a cursor is shown (test_cursor) */
+		sprintf(what, "%d bpp: GFX_HW_CURSOR not set before show_mouse", depth);
 		check((caps & GFX_HW_CURSOR) == 0, what);
 		sprintf(what, "%d bpp: rectfill result correct (%s)", depth, file);
 		check(ok, what);
@@ -223,9 +224,167 @@ static void test_video_bitmaps(int depth)
 	}
 }
 
+/* M3: sprites and masked blits (transparent blits) and text (mono images).
+ * Text is compared with the same text drawn by Allegro's software renderer
+ * into a memory bitmap. */
+static int same_area(BITMAP* a, int ax, int ay, BITMAP* b, int bx, int by,
+                     int w, int h)
+{
+	int x, y;
+	for (y = 0; y < h; ++y) {
+		for (x = 0; x < w; ++x) {
+			if (getpixel(a, ax + x, ay + y) != getpixel(b, bx + x, by + y)) {
+				return 0;
+			}
+		}
+	}
+	return 1;
+}
+
+static void test_sprites_and_text(int depth)
+{
+	char what[160];
+	char file[16];
+	PALETTE pal;
+	BITMAP *page, *spr, *vspr, *ref;
+	int caps, blue, red, white, black, i;
+	int sprite_ok[4];
+	int text_transparent, text_solid;
+	static const char* sprite_how[4] = {"draw_sprite from memory",
+	                                    "draw_sprite from video memory",
+	                                    "masked_blit from memory",
+	                                    "masked_blit from video memory"};
+
+	set_color_depth(depth);
+	if (set_gfx_mode(GFX_VBEAF, 640, 480, 0, 2 * 480 + 100) != 0) {
+		char err[ALLEGRO_ERROR_SIZE];
+		strcpy(err, allegro_error);
+		sprintf(what, "%d bpp: set_gfx_mode for sprites and text: %s", depth, err);
+		check(0, what);
+		return;
+	}
+	caps = gfx_capabilities;
+	get_palette(pal);
+	blue  = makecol(0, 0, 255);
+	red   = makecol(255, 0, 0);
+	white = makecol(255, 255, 255);
+	black = makecol(0, 0, 0);
+
+	/* Allegro hands out video bitmaps from the whole screen surface, the
+	 * visible part included: reserve the visible page first, so that the
+	 * sprite in video memory lies below it. */
+	page = create_video_bitmap(640, 480);
+	spr  = create_bitmap(16, 16);
+	vspr = create_video_bitmap(16, 16);
+	ref  = create_bitmap(64, 8);
+	if (!page || !spr || !vspr || !ref) {
+		set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+		sprintf(what, "%d bpp: create sprite bitmaps", depth);
+		check(0, what);
+		return;
+	}
+	clear_to_color(spr, bitmap_mask_color(spr));
+	rectfill(spr, 4, 4, 11, 11, red);
+	blit(spr, vspr, 0, 0, 0, 0, 16, 16);
+
+	clear_to_color(screen, blue);
+	draw_sprite(screen, spr, 10, 10);
+	draw_sprite(screen, vspr, 40, 10);
+	masked_blit(spr, screen, 0, 0, 70, 10, 16, 16);
+	masked_blit(vspr, screen, 0, 0, 100, 10, 16, 16);
+	for (i = 0; i < 4; ++i) {
+		const int x0 = 10 + 30 * i;
+		sprite_ok[i] = getpixel(screen, x0, 10) == blue &&
+		               getpixel(screen, x0 + 3, 13) == blue &&
+		               getpixel(screen, x0 + 4, 14) == red &&
+		               getpixel(screen, x0 + 11, 21) == red &&
+		               getpixel(screen, x0 + 12, 22) == blue;
+	}
+
+	/* Text: transparent and solid background, against software output */
+	textout_ex(screen, font, "VBE/AF", 200, 40, white, -1);
+	textout_ex(screen, font, "VBE/AF", 200, 60, white, black);
+	clear_to_color(ref, blue);
+	textout_ex(ref, font, "VBE/AF", 0, 0, white, -1);
+	text_transparent = same_area(screen, 200, 40, ref, 0, 0, 48, 8);
+	clear_to_color(ref, blue);
+	textout_ex(ref, font, "VBE/AF", 0, 0, white, black);
+	text_solid = same_area(screen, 200, 60, ref, 0, 0, 48, 8);
+
+	sprintf(file, "SPR%02d.BMP", depth);
+	save_bitmap(file, screen, pal);
+
+	destroy_bitmap(ref);
+	destroy_bitmap(vspr);
+	destroy_bitmap(spr);
+	destroy_bitmap(page);
+	set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+
+	sprintf(what, "%d bpp: GFX_HW_VRAM_BLIT_MASKED and GFX_HW_MEM_BLIT_MASKED reported",
+	        depth);
+	check((caps & GFX_HW_VRAM_BLIT_MASKED) && (caps & GFX_HW_MEM_BLIT_MASKED), what);
+	sprintf(what, "%d bpp: GFX_HW_GLYPH reported", depth);
+	check((caps & GFX_HW_GLYPH) != 0, what);
+	for (i = 0; i < 4; ++i) {
+		sprintf(what, "%d bpp: %s", depth, sprite_how[i]);
+		check(sprite_ok[i], what);
+	}
+	sprintf(what, "%d bpp: text, transparent background, matches software (%s)",
+	        depth, file);
+	check(text_transparent, what);
+	sprintf(what, "%d bpp: text, solid background, matches software", depth);
+	check(text_solid, what);
+}
+
+/* M4: Allegro installs the hardware cursor (GFX_HW_CURSOR) and moving it
+ * leaves the screen pixels unchanged; with hwcursor = false it falls back
+ * to its software cursor, which draws into the screen. */
+static void test_cursor(int depth, int expect_hw)
+{
+	char what[120];
+	int bg, x, y, same = 1, hw;
+
+	set_color_depth(depth);
+	if (set_gfx_mode(GFX_VBEAF, 640, 480, 0, 0) != 0) {
+		sprintf(what, "%d bpp: set_gfx_mode for the cursor test", depth);
+		check(0, what);
+		return;
+	}
+	bg = makecol(0, 64, 128);
+	clear_to_color(screen, bg);
+	set_mouse_sprite(NULL);
+	position_mouse(100, 100);
+	show_mouse(screen);
+	hw = (gfx_capabilities & GFX_HW_CURSOR) != 0;
+	position_mouse(10, 10);
+	position_mouse(300, 200);
+	rest(50);
+	for (y = 0; y < 480 && same; y += 2) {
+		for (x = 0; x < 640; x += 2) {
+			if (getpixel(screen, x, y) != bg) {
+				same = 0;
+				break;
+			}
+		}
+	}
+	show_mouse(NULL);
+	set_gfx_mode(GFX_TEXT, 0, 0, 0, 0);
+
+	if (expect_hw) {
+		sprintf(what, "%d bpp: GFX_HW_CURSOR: Allegro uses the hardware cursor", depth);
+		check(hw, what);
+		sprintf(what, "%d bpp: hardware cursor leaves the screen pixels unchanged", depth);
+		check(same, what);
+	} else {
+		sprintf(what, "%d bpp: hwcursor=false: software cursor (no GFX_HW_CURSOR)", depth);
+		check(!hw && !same, what);
+	}
+}
+
 int main(int argc, char** argv)
 {
-	int expect_accel = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_accel  = !(argc > 1 && strcmp(argv[1], "noaccel") == 0);
+	int expect_cursor = !(argc > 1 && strcmp(argv[1], "nocursor") == 0);
 	int i, ok;
 
 	if (allegro_init() != 0) {
@@ -233,6 +392,10 @@ int main(int argc, char** argv)
 		return 1;
 	}
 
+	install_timer();
+	if (install_mouse() < 0) {
+		printf("INFO no mouse driver: cursor tests skipped\n");
+	}
 	list_modes();
 	test_depth(8, expect_accel);
 	test_depth(16, expect_accel);
@@ -242,6 +405,14 @@ int main(int argc, char** argv)
 		test_video_bitmaps(8);
 		test_video_bitmaps(16);
 		test_video_bitmaps(32);
+		test_sprites_and_text(8);
+		test_sprites_and_text(16);
+		test_sprites_and_text(32);
+		if (mouse_driver && mouse_driver->id != MOUSEDRV_NONE) {
+			test_cursor(8, expect_cursor);
+			test_cursor(16, expect_cursor);
+			test_cursor(32, expect_cursor);
+		}
 
 		set_color_depth(16);
 		ok = 1;
